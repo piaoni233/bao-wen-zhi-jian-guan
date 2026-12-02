@@ -675,4 +675,42 @@ describe('UI core flows (JSDOM integration)', () => {
     expect(fallbackTa.value).toContain('10.52%');
     expect(fallbackTa.value).toContain('改进清单');
   });
+
+  it('T3 draft flows: XHS and Zhihu draft samples diagnose end to end', async () => {
+    const root = document.getElementById('app');
+    const fakeIdb = new IDBFactory();
+    await bootstrapApp(root, {
+      storageOptions: { indexedDBImpl: fakeIdb, dbName: 'ui_test_db_draft' },
+    });
+
+    // 小红书草稿：载入示例 -> 诊断 94 分（优秀）
+    [...document.querySelectorAll('.mode-tab')].find((b) => b.textContent === '小红书').click();
+    [...document.querySelectorAll('.mode-tab')].find((b) => b.textContent === '草稿诊断').click();
+    /** @type {HTMLButtonElement} */ (document.getElementById('load-sample-btn')).click();
+    const xhsGenBtn = /** @type {HTMLButtonElement} */ (document.getElementById('generate-report-btn'));
+    expect(xhsGenBtn.disabled).toBe(false);
+    xhsGenBtn.click();
+    await vi.waitFor(() => {
+      expect(document.querySelector('.draft-report-view')).not.toBeNull();
+    });
+    let reportText = document.body.textContent || '';
+    expect(reportText).toContain('94 分');
+    expect(reportText).toContain('优秀');
+    expect(reportText).toContain('核心问题');
+    expect(reportText).toContain('免费诊断到此为止');
+
+    // 知乎草稿：返回工作台，切回知乎，载入示例 -> 诊断 98 分（优秀）
+    [...document.querySelectorAll('button')].find((b) => b.textContent === '返回工作台').click();
+    [...document.querySelectorAll('.mode-tab')].find((b) => b.textContent === '知乎').click();
+    /** @type {HTMLButtonElement} */ (document.getElementById('load-sample-btn')).click();
+    const zhGenBtn = /** @type {HTMLButtonElement} */ (document.getElementById('generate-report-btn'));
+    expect(zhGenBtn.disabled).toBe(false);
+    zhGenBtn.click();
+    await vi.waitFor(() => {
+      expect(document.querySelector('.draft-report-view')).not.toBeNull();
+    });
+    reportText = document.body.textContent || '';
+    expect(reportText).toContain('98 分');
+    expect(reportText).toContain('优秀');
+  });
 });

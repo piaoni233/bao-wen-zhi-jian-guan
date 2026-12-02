@@ -45,7 +45,7 @@ describe('爆文质检官 T1：平台 / 模式切换', () => {
     expect(genBtn.disabled).toBe(false);
   });
 
-  it('切到草稿诊断显示 T3 开发中提示，解析草稿文本', async () => {
+  it('切到草稿诊断已就绪：可载入草稿示例并诊断', async () => {
     const root = document.getElementById('app');
     await bootstrapApp(root, {
       storageOptions: { indexedDBImpl: new IDBFactory(), dbName: 'switch_test_db_3' },
@@ -54,10 +54,14 @@ describe('爆文质检官 T1：平台 / 模式切换', () => {
     const draftTab = [...document.querySelectorAll('.mode-tab')].find((b) => b.textContent === '草稿诊断');
     draftTab.click();
     expect(document.body.textContent).toContain('粘贴知乎回答草稿');
-    expect(document.body.textContent).toContain('草稿诊断引擎开发中（T3）');
+    expect(document.body.textContent).not.toContain('草稿诊断引擎开发中');
     const genBtn = /** @type {HTMLButtonElement} */ (document.getElementById('generate-report-btn'));
-    expect(genBtn.disabled).toBe(true);
     expect(genBtn.textContent).toBe('开始草稿诊断');
+    expect(genBtn.disabled).toBe(true);
+    const loadBtn = /** @type {HTMLButtonElement} */ (document.getElementById('load-sample-btn'));
+    expect(loadBtn).not.toBeNull();
+    loadBtn.click();
+    expect(genBtn.disabled).toBe(false);
 
     expect(parseDraftText('')).toEqual({ title: '', coverText: '', body: '' });
     expect(

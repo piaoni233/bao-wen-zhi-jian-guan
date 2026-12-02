@@ -8,8 +8,8 @@ import {
   parseDateTimeLocalValue,
   formatUtcMinute,
 } from '../core/date.js';
-import { ZHIHU_SAMPLE_TEXT, SAMPLE_AS_OF_UTC_MS } from '../core/zhihu-sample.js';
-import { XHS_SAMPLE_TEXT, XHS_SAMPLE_AS_OF_UTC_MS } from '../core/xhs-sample.js';
+import { ZHIHU_SAMPLE_TEXT, SAMPLE_AS_OF_UTC_MS, ZHIHU_DRAFT_SAMPLE_TEXT } from '../core/zhihu-sample.js';
+import { XHS_SAMPLE_TEXT, XHS_SAMPLE_AS_OF_UTC_MS, XHS_DRAFT_SAMPLE_TEXT } from '../core/xhs-sample.js';
 
 /**
  * 复盘工作台视图（详细设计 §2.6、§6.1、§6.2）
@@ -119,11 +119,11 @@ export function renderWorkspaceView(props) {
   const platform = props.platform;
   const workMode = props.workMode;
   const isDraft = workMode === 'draft';
-  // T2 已落地小红书复盘引擎（复盘模式全平台就绪）；T3 落地草稿诊断引擎后再放开草稿模式
-  const isModeReady = workMode === 'review';
+  // T3 已落地草稿诊断引擎：复盘与草稿模式全平台就绪
   const isXhs = platform === 'xhs';
   const activeSampleText = isXhs ? XHS_SAMPLE_TEXT : ZHIHU_SAMPLE_TEXT;
   const activeSampleAsOfUtcMs = isXhs ? XHS_SAMPLE_AS_OF_UTC_MS : SAMPLE_AS_OF_UTC_MS;
+  const activeDraftSampleText = isXhs ? XHS_DRAFT_SAMPLE_TEXT : ZHIHU_DRAFT_SAMPLE_TEXT;
   const itemNoun = isXhs ? '笔记' : '回答';
   const likeLabel = isXhs ? '点赞' : '赞同';
 
@@ -220,16 +220,33 @@ export function renderWorkspaceView(props) {
     sampleBadge.classList.toggle('is-hidden', !currentIsSample);
     feedbackBox.replaceChildren();
 
-    if (!isModeReady) {
-      const comingSoon = '草稿诊断引擎开发中（T3），请先使用复盘模式。';
-      feedbackBox.appendChild(
-        el('div', { className: 'alert-box alert-info' }, [
-          el('div', { className: 'alert-title' }, ['该模式即将上线']),
-          el('div', { className: 'issue-msg' }, [comingSoon]),
-        ]),
-      );
-      generateBtn.disabled = true;
-      generateBtn.textContent = isDraft ? '开始草稿诊断' : '一键生成复盘报告';
+    if (isDraft) {
+      // 草稿模式：只校验标题 + 正文是否齐全，不走复盘的数据块解析
+      const draft = parseDraftText(currentText);
+      const hasTitle = Boolean(draft.title);
+      const hasBody = Boolean(draft.body);
+      feedbackBox.replaceChildren();
+      if (!hasTitle || !hasBody) {
+        feedbackBox.appendChild(
+          el('div', { className: 'alert-box alert-info' }, [
+            el('div', { className: 'alert-title' }, ['请先粘贴草稿']),
+            el('div', { className: 'issue-msg' }, [
+              '第一行写标题，其余写正文；小红书草稿第二行可写「封面文案：……」。',
+            ]),
+          ]),
+        );
+      } else {
+        feedbackBox.appendChild(
+          el('div', { className: 'parse-status-bar' }, [
+            el('span', { className: 'status-pill' }, [`标题：${draft.title}`]),
+            el('span', { className: 'muted-text' }, [
+              `正文 ${[...draft.body].length} 字${draft.coverText ? ' · 含封面文案' : ''}`,
+            ]),
+          ]),
+        );
+      }
+      generateBtn.disabled = !hasTitle || !hasBody;
+      generateBtn.textContent = '开始草稿诊断';
       return;
     }
 
@@ -374,6 +391,15 @@ export function renderWorkspaceView(props) {
       id: 'load-sample-btn',
       className: 'btn btn-secondary',
       onClick: () => {
+        if (isDraft) {
+          currentText = activeDraftSampleText;
+          currentIsSample = false;
+          textarea.value = currentText;
+          props.onChangeText(currentText, false);
+          updateValidationUi();
+          showToast(isXhs ? '已载入小红书草稿诊断示例' : '已载入知乎草稿诊断示例', 'info');
+          return;
+        }
         currentText = activeSampleText;
         currentAsOfUtcMs = activeSampleAsOfUtcMs;
         currentIsSample = true;
@@ -435,10 +461,6 @@ export function renderWorkspaceView(props) {
     if (isGenerating) return;
     syncFromInputs();
     updateValidationUi();
-    if (!isModeReady) {
-      showToast('该模式尚未上线', 'info');
-      return;
-    }
     if (isDraft) {
       const draft = parseDraftText(currentText);
       if (!draft.title || !draft.body) {
@@ -620,7 +642,7 @@ export function renderWorkspaceView(props) {
           ]),
       el('div', { className: 'toolbar-actions' }, [
         sampleBadge,
-        isModeReady ? loadSampleBtn : null,
+        loadSampleBtn,
         clearBtn,
       ]),
     ]),
@@ -639,7 +661,7 @@ export function renderWorkspaceView(props) {
       ]),
     ]),
     textarea,
-    isModeReady ? helperDetails : null,
+    isDraft ? null : helperDetails,
     feedbackBox,
     el('div', { className: 'workspace-cta' }, [generateBtn]),
   ]);

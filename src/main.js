@@ -5,8 +5,10 @@ import { ENGINE_VERSION } from './types.js';
 import { localDateToWallUtcMs } from './core/date.js';
 import { computeBatchMetrics } from './core/calculator.js';
 import { diagnoseBatch } from './core/diagnoser.js';
-import { buildReportModel, buildXhsReportModel } from './core/report.js';
+import { buildReportModel, buildXhsReportModel, buildDraftReportModel } from './core/report.js';
 import { computeXhsNoteMetrics, evaluateXhsNote } from './xhs/noteReview.js';
+import { checkXhsDraft } from './xhs/draftCheck.js';
+import { checkZhihuDraft } from './core/draftCheck.js';
 import { SAMPLE_AI_DIAGNOSIS } from './core/zhihu-sample.js';
 import { createStorageAdapter } from './storage/idb.js';
 import { createReviewStore, generateReviewId } from './storage/review-store.js';
@@ -36,6 +38,7 @@ import {
 import { renderAppShell } from './ui/app-shell.js';
 import { renderWorkspaceView } from './ui/workspace-view.js';
 import { renderReportView } from './ui/report-view.js';
+import { renderDraftReportView } from './ui/draft-report-view.js';
 import { renderHistoryView } from './ui/history-view.js';
 import { renderSettingsView } from './ui/settings-view.js';
 import { showManualCopyModal, showToast } from './ui/dom.js';
@@ -71,6 +74,7 @@ export async function bootstrapApp(root, deps = {}) {
    *   currentDiagnosis: import('./types.js').DiagnosisResult|null,
    *   currentXhsMetrics: import('./types.js').XhsBatchMetrics|null,
    *   currentXhsDiagnosis: import('./types.js').XhsDiagnosisResult|null,
+   *   currentDraftReport: import('./types.js').DraftReportModel|null,
    *   reviews: import('./types.js').ReviewRecord[],
    *   trackedAnswers: import('./types.js').AnswerIndexRecord[],
    *   baseline: import('./types.js').HistoryBaseline
@@ -92,6 +96,7 @@ export async function bootstrapApp(root, deps = {}) {
     currentDiagnosis: null,
     currentXhsMetrics: null,
     currentXhsDiagnosis: null,
+    currentDraftReport: null,
     reviews: [],
     trackedAnswers: [],
     baseline: {
@@ -243,6 +248,7 @@ export async function bootstrapApp(root, deps = {}) {
     state.currentDiagnosis = diagnosis;
     state.currentXhsMetrics = null;
     state.currentXhsDiagnosis = null;
+    state.currentDraftReport = null;
     try {
       await refreshStorageCache();
     } catch {
@@ -252,6 +258,25 @@ export async function bootstrapApp(root, deps = {}) {
     if (savedOk) {
       showToast('复盘报告已生成并保存至本地历史', 'success');
     }
+  }
+
+  /**
+   * 草稿诊断链路（T3）：本地确定性评分 -> 草稿报告模型 -> 跳转报告页。
+   * 草稿不写入历史（不参与基线与跨期索引），仅当次会话展示与导出。
+   * @param {{title: string, coverText: string, body: string}} draft
+   */
+  async function handleGenerateDraft(draft) {
+    const result =
+      state.platform === 'xhs' ? checkXhsDraft(draft) : checkZhihuDraft(draft);
+    const nowMs = localDateToWallUtcMs(new Date());
+    state.currentDraftReport = buildDraftReportModel(result, nowMs);
+    state.currentReview = null;
+    state.currentMetrics = null;
+    state.currentDiagnosis = null;
+    state.currentXhsMetrics = null;
+    state.currentXhsDiagnosis = null;
+    navigate('report');
+    showToast(`草稿诊断完成：${result.totalScore} 分（${result.tier}）`, 'success');
   }
 
   /**
@@ -307,6 +332,7 @@ export async function bootstrapApp(root, deps = {}) {
     state.currentDiagnosis = null;
     state.currentXhsMetrics = metrics;
     state.currentXhsDiagnosis = diagnosis;
+    state.currentDraftReport = null;
     try {
       await refreshStorageCache();
     } catch {
@@ -357,9 +383,8 @@ export async function bootstrapApp(root, deps = {}) {
           onGenerate: async (parsed) => {
             await handleGenerateReport(parsed);
           },
-          onGenerateDraft: async () => {
-            // T3 落地草稿诊断引擎后替换为真实诊断流程
-            showToast('草稿诊断引擎开发中（T3），请先使用复盘模式', 'info');
+          onGenerateDraft: async (draft) => {
+            await handleGenerateDraft(draft);
           },
         }),
       );
@@ -367,6 +392,16 @@ export async function bootstrapApp(root, deps = {}) {
     }
 
     if (state.activeView === 'report') {
+      // 草稿诊断报告与复盘报告共用报告页，按当前报告类型分发
+      if (state.currentDraftReport) {
+        viewContainer.appendChild(
+          renderDraftReportView({
+            draftReport: state.currentDraftReport,
+            onGoWorkspace: () => navigate('workspace'),
+          }),
+        );
+        return;
+      }
       const activeProvider = getProviderById(state.settings.aiProviderId, state.settings.customProviders);
       const apiKey = loadProviderApiKey(activeProvider.id);
       const canRunLiveAi = Boolean(state.currentReview && state.currentMetrics && state.currentDiagnosis);
@@ -465,6 +500,7 @@ export async function bootstrapApp(root, deps = {}) {
           baseline: state.baseline,
           onOpenReview: (rev) => {
             state.currentReview = rev;
+            state.currentDraftReport = null;
             if (rev.reportModel?.meta?.platform === 'xhs') {
               state.currentMetrics = null;
               state.currentDiagnosis = null;
@@ -492,6 +528,7 @@ export async function bootstrapApp(root, deps = {}) {
               state.currentDiagnosis = null;
               state.currentXhsMetrics = null;
               state.currentXhsDiagnosis = null;
+              state.currentDraftReport = null;
             }
             await refreshStorageCache();
             render();

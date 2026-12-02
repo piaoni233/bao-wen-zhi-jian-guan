@@ -221,6 +221,48 @@
  */
 
 /**
+ * 草稿诊断单维结果。
+ * @typedef {Object} DraftDimensionResult
+ * @property {string} key 维度键（title/opening/structure/keywords/risk/commentRisk/evidence）
+ * @property {string} name 维度名
+ * @property {number} weight 满分
+ * @property {number} score 得分
+ * @property {string[]} findings 发现（每条一句话）
+ */
+
+/**
+ * 草稿诊断结果（本地确定性引擎）。
+ * @typedef {Object} DraftCheckResult
+ * @property {Platform} platform
+ * @property {string} title
+ * @property {string} [coverText] 小红书封面文案（可选）
+ * @property {string} body
+ * @property {number} totalScore 总分 0–100
+ * @property {'优秀'|'良好'|'一般'|'偏弱'} tier 档位
+ * @property {DraftDimensionResult[]} dimensions 各维得分
+ * @property {string[]} coreIssues 核心问题（得分率最低的 3 个维度，各 1 条）
+ * @property {Array<{word:string, count:number, category:string}>} bannedHits 命中的限流词（知乎为空）
+ * @property {string[]} warnings 置顶警告（引流词 / 绝对化用语 / 无信源断言）
+ */
+
+/**
+ * 草稿诊断报告模型（报告页渲染与 Markdown 导出共用）。
+ * @typedef {Object} DraftReportModel
+ * @property {Platform} platform
+ * @property {string} title
+ * @property {string} [coverText]
+ * @property {number} totalScore
+ * @property {'优秀'|'良好'|'一般'|'偏弱'} tier
+ * @property {DraftDimensionResult[]} dimensions
+ * @property {string[]} coreIssues
+ * @property {Array<{word:string, count:number, category:string}>} bannedHits
+ * @property {string[]} warnings
+ * @property {number} createdAtUtcMs
+ * @property {string} createdAtDisplay
+ * @property {string} markdown
+ */
+
+/**
  * 小红书单篇笔记指标（点赞率/收藏率/评论率/互动率/收藏点赞比）。
  * @typedef {Object} XhsNoteMetrics
  * @property {ParsedAnswer} raw

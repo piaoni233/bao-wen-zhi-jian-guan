@@ -1,6 +1,7 @@
 // @ts-check
 
 import { formatFixedHalfEven, formatPercent } from './round.js';
+import { formatUtcMinute } from './date.js';
 import { XHS_REFERENCE_DISCLAIMER, buildXhsNextTemplate, countQuestionComments } from '../xhs/noteReview.js';
 
 /**
@@ -778,4 +779,90 @@ export function serializeReportToMarkdown(model) {
   }
 
   return out.join('\n');
+}
+
+/**
+ * 将草稿诊断结果序列化为 Markdown（免费诊断报告）。
+ * @param {import('../types.js').DraftReportModel} model
+ * @returns {string}
+ */
+export function serializeDraftReportToMarkdown(model) {
+  const isXhs = model.platform === 'xhs';
+  /** @type {string[]} */
+  const out = [];
+  out.push(`# ${isXhs ? '小红书笔记草稿诊断报告' : '知乎回答草稿诊断报告'}`);
+  out.push('');
+  out.push(`> 诊断时间：${model.createdAtDisplay}｜本地确定性引擎，不调用服务端 AI`);
+  out.push('');
+  out.push(`## 总分：${model.totalScore} 分（${model.tier}）`);
+  out.push('');
+  out.push(`**标题**：${model.title}`);
+  if (model.coverText) {
+    out.push(`**封面文案**：${model.coverText}`);
+  }
+  out.push('');
+  out.push('## 各维得分');
+  out.push('');
+  for (const d of model.dimensions) {
+    out.push(`### ${d.name}：${d.score}/${d.weight} 分`);
+    for (const f of d.findings) {
+      out.push(`- ${f}`);
+    }
+    out.push('');
+  }
+  out.push('## 核心问题（最值得先改的 3 条）');
+  out.push('');
+  model.coreIssues.forEach((issue, idx) => {
+    out.push(`${idx + 1}. ${issue}`);
+  });
+  out.push('');
+  if (model.warnings.length > 0) {
+    out.push('## ⚠️ 置顶警告');
+    out.push('');
+    for (const w of model.warnings) {
+      out.push(`- ${w}`);
+    }
+    out.push('');
+  }
+  if (model.bannedHits.length > 0) {
+    out.push('## 限流词命中');
+    out.push('');
+    out.push('> 词库为确定性启发式规则，不代表平台官方标准；命中不等于一定限流，仅提示建议改写。');
+    out.push('');
+    for (const h of model.bannedHits) {
+      out.push(`- “${h.word}”×${h.count}（${h.category}）`);
+    }
+    out.push('');
+  }
+  out.push('---');
+  out.push('');
+  out.push('免费诊断到此为止；爆款改写解锁随 T4/T5 上线。');
+  out.push('');
+  return out.join('\n');
+}
+
+/**
+ * 组装草稿诊断报告模型（渲染与 Markdown 导出共用同一个模型）。
+ * @param {import('../types.js').DraftCheckResult} result
+ * @param {number} createdAtUtcMs
+ * @returns {import('../types.js').DraftReportModel}
+ */
+export function buildDraftReportModel(result, createdAtUtcMs) {
+  /** @type {import('../types.js').DraftReportModel} */
+  const model = {
+    platform: result.platform,
+    title: result.title,
+    coverText: result.coverText,
+    totalScore: result.totalScore,
+    tier: result.tier,
+    dimensions: result.dimensions,
+    coreIssues: result.coreIssues,
+    bannedHits: result.bannedHits,
+    warnings: result.warnings,
+    createdAtUtcMs,
+    createdAtDisplay: formatUtcMinute(createdAtUtcMs),
+    markdown: '',
+  };
+  model.markdown = serializeDraftReportToMarkdown(model);
+  return model;
 }
