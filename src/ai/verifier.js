@@ -524,3 +524,105 @@ export function splitTextWithUnverifiedMarks(text, unverifiedTokens, unverifiedS
   }
   return segments.length > 0 ? segments : [{ text, unverified: false }];
 }
+
+// ---------------------------------------------------------------------------
+// T4：付费改写输出核验（详细设计 05 §3.5）
+// - 数字核验：复用 findUnverifiedTokensInText（数字必须来自输入载荷）
+// - 出处核验：复用 findUnverifiedSourceClaims
+// - 平台术语核验：知乎改写禁「笔记/封面/点赞」，小红书改写禁「回答/赞同」
+// - 长度核验：fullRewrite 200–3000 字；titleMatrix 恰好 3 个；coverPrompts 恰好 2 个；
+//   changeNotes ≤5 条，每条 ≤40 字
+// ---------------------------------------------------------------------------
+
+/** 知乎改写中禁用的其他平台术语。 */
+export const ZHIHU_FORBIDDEN_TERMS = ['笔记', '封面', '点赞'];
+/** 小红书改写中禁用的其他平台术语。 */
+export const XHS_FORBIDDEN_TERMS = ['回答', '赞同'];
+
+/**
+ * 找出一段文本中出现的串台术语（去重，按首次出现顺序）。
+ * @param {string} text
+ * @param {import('../types.js').Platform} platform
+ * @returns {string[]}
+ */
+export function findPlatformTermViolations(text, platform) {
+  if (typeof text !== 'string' || !text) return [];
+  const terms = platform === 'xhs' ? XHS_FORBIDDEN_TERMS : ZHIHU_FORBIDDEN_TERMS;
+  return terms.filter((t) => text.includes(t));
+}
+
+/**
+ * 对改写输出 RewriteResult 做完整核验（数字 + 出处 + 术语 + 长度）。
+ * @param {{fullRewrite: string, titleMatrix: string[], coverPrompts: string[], changeNotes: string[]}} rewrite
+ * @param {any} payload 改写脱敏载荷（buildSanitizedRewritePayload 产物）
+ * @param {import('../types.js').Platform} platform
+ * @returns {{
+ *   ok: boolean,
+ *   unverifiedNumbers: string[],
+ *   unverifiedSources: string[],
+ *   termViolations: string[],
+ *   lengthIssues: string[],
+ * }}
+ */
+export function verifyRewriteOutput(rewrite, payload, platform) {
+  const allowed = collectAllowedNumbers(payload);
+  const corpus = collectAllowedSourceCorpus(payload);
+  const texts = [
+    rewrite.fullRewrite || '',
+    ...(rewrite.titleMatrix || []),
+    ...(rewrite.coverPrompts || []),
+    ...(rewrite.changeNotes || []),
+  ];
+
+  /** @type {string[]} */
+  const unverifiedNumbers = [];
+  /** @type {string[]} */
+  const unverifiedSources = [];
+  /** @type {string[]} */
+  const termViolations = [];
+  for (const text of texts) {
+    for (const t of findUnverifiedTokensInText(text, allowed)) {
+      if (!unverifiedNumbers.includes(t)) unverifiedNumbers.push(t);
+    }
+    for (const s of findUnverifiedSourceClaims(text, corpus)) {
+      if (!unverifiedSources.includes(s)) unverifiedSources.push(s);
+    }
+    for (const v of findPlatformTermViolations(text, platform)) {
+      if (!termViolations.includes(v)) termViolations.push(v);
+    }
+  }
+
+  /** @type {string[]} */
+  const lengthIssues = [];
+  const fullLen = [...(rewrite.fullRewrite || '')].length;
+  if (fullLen < 200 || fullLen > 3000) {
+    lengthIssues.push(`改写全文 ${fullLen} 字，不在 200–3000 字范围内`);
+  }
+  if (!Array.isArray(rewrite.titleMatrix) || rewrite.titleMatrix.length !== 3) {
+    lengthIssues.push(`备选标题应为 3 个，实际 ${Array.isArray(rewrite.titleMatrix) ? rewrite.titleMatrix.length : 0} 个`);
+  } else if (rewrite.titleMatrix.some((t) => !String(t || '').trim())) {
+    lengthIssues.push('备选标题含空项');
+  }
+  if (!Array.isArray(rewrite.coverPrompts) || rewrite.coverPrompts.length !== 2) {
+    lengthIssues.push(`封面提示词应为 2 条，实际 ${Array.isArray(rewrite.coverPrompts) ? rewrite.coverPrompts.length : 0} 条`);
+  } else if (rewrite.coverPrompts.some((t) => !String(t || '').trim())) {
+    lengthIssues.push('封面提示词含空项');
+  }
+  if (!Array.isArray(rewrite.changeNotes) || rewrite.changeNotes.length > 5) {
+    lengthIssues.push(`改动说明应 ≤5 条，实际 ${Array.isArray(rewrite.changeNotes) ? rewrite.changeNotes.length : 0} 条`);
+  } else if (rewrite.changeNotes.some((t) => [...String(t || '')].length > 40)) {
+    lengthIssues.push('改动说明有超过 40 字的条目');
+  }
+
+  return {
+    ok:
+      unverifiedNumbers.length === 0 &&
+      unverifiedSources.length === 0 &&
+      termViolations.length === 0 &&
+      lengthIssues.length === 0,
+    unverifiedNumbers,
+    unverifiedSources,
+    termViolations,
+    lengthIssues,
+  };
+}

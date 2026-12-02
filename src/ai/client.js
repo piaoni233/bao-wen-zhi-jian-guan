@@ -2,18 +2,22 @@
 
 import { getProviderById } from './providers.js';
 import { buildAiMessages, buildSanitizedAiPayload } from './prompt.js';
-import { verifyAiOutputNumbers } from './verifier.js';
+import { verifyAiOutputNumbers, verifyRewriteOutput } from './verifier.js';
 
 /**
  * OpenAI 兼容直连客户端、90 秒 AbortController 超时、6 类中文错误分类、
  * 示例报告实时生成与自动回退（R1）以及轻量连通性测试（R4）。
+ * T4 新增：后端改写代理调用（POST /api/ai/rewrite，95 秒超时）与
+ * RewriteResult 严格 JSON 解析；BYOK 直连分支保留（S 级）。
  */
 
 export const AI_TIMEOUT_MS = 90_000;
 export const CONNECTIVITY_TIMEOUT_MS = 15_000;
+/** 后端改写代理超时（详细设计 04 §3.5：后端 85 秒，前端 95 秒）。 */
+export const REWRITE_TIMEOUT_MS = 95_000;
 
 /**
- * @typedef {'AUTH_INVALID'|'QUOTA_EXCEEDED'|'MODEL_NOT_FOUND'|'TIMEOUT'|'CORS_OR_NETWORK'|'PARSE_ERROR'} AiErrorCode
+ * @typedef {'AUTH_INVALID'|'QUOTA_EXCEEDED'|'MODEL_NOT_FOUND'|'TIMEOUT'|'CORS_OR_NETWORK'|'PARSE_ERROR'|'ENTITLEMENT_REQUIRED'|'AI_VERIFY_FAILED'|'AI_TIMEOUT'|'RATE_LIMITED'} AiErrorCode
  */
 
 /** @type {Record<AiErrorCode, string>} */
@@ -25,6 +29,10 @@ export const AI_ERROR_MESSAGES = {
   CORS_OR_NETWORK:
     '无法直连大模型接口：可能是当前网络不可达，或浏览器拦截了跨域请求（请先使用“测试连通性”检查，或选用已通过 CORS 预检的服务商）。',
   PARSE_ERROR: '模型返回格式不符合预期，无法结构化展示；可重试一次或切换更稳定的模型。',
+  ENTITLEMENT_REQUIRED: '本篇改写尚未解锁：请先支付单次解锁或兑换次卡 / 体验码。',
+  AI_VERIFY_FAILED: '为保证数据准确，系统拦截了存在数值偏差的生成结果，本次未扣减额度，请点击重新生成。',
+  AI_TIMEOUT: 'AI 正在高峰排队，本次请求超时。你的免费诊断结果已保留（付费次数未扣减），请稍后一键重试。',
+  RATE_LIMITED: '请求过于频繁，请稍等片刻再试；本次未扣减额度。',
 };
 
 /** @type {Record<AiErrorCode, string>} */
@@ -35,6 +43,10 @@ export const AI_ERROR_SHORT_LABELS = {
   TIMEOUT: '请求超时',
   CORS_OR_NETWORK: '网络不可达或跨域受阻',
   PARSE_ERROR: '返回格式异常',
+  ENTITLEMENT_REQUIRED: '尚未解锁',
+  AI_VERIFY_FAILED: '生成结果未通过核验',
+  AI_TIMEOUT: '改写超时',
+  RATE_LIMITED: '请求过于频繁',
 };
 
 export class AiClientError extends Error {
@@ -117,6 +129,164 @@ export function parseAiJsonResponse(rawContent) {
       .map((x) => x.trim()),
     rewriteSuggestions,
   };
+}
+
+/**
+ * 校验改写结果对象是否符合 RewriteResult 严格 Schema（详细设计 05 §3.4）。
+ * @param {any} obj
+ * @returns {{fullRewrite: string, titleMatrix: string[], coverPrompts: string[], changeNotes: string[]}}
+ */
+export function validateRewriteResult(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    throw new AiClientError('PARSE_ERROR', '改写结果非对象');
+  }
+  if (typeof obj.fullRewrite !== 'string' || !obj.fullRewrite.trim()) {
+    throw new AiClientError('PARSE_ERROR', '缺少改写全文 fullRewrite');
+  }
+  if (
+    !Array.isArray(obj.titleMatrix) ||
+    obj.titleMatrix.length !== 3 ||
+    obj.titleMatrix.some((t) => typeof t !== 'string' || !t.trim())
+  ) {
+    throw new AiClientError('PARSE_ERROR', '备选标题 titleMatrix 须为 3 个非空字符串');
+  }
+  if (
+    !Array.isArray(obj.coverPrompts) ||
+    obj.coverPrompts.length !== 2 ||
+    obj.coverPrompts.some((t) => typeof t !== 'string' || !t.trim())
+  ) {
+    throw new AiClientError('PARSE_ERROR', '封面提示词 coverPrompts 须为 2 个非空字符串');
+  }
+  if (
+    !Array.isArray(obj.changeNotes) ||
+    obj.changeNotes.length > 5 ||
+    obj.changeNotes.some((t) => typeof t !== 'string')
+  ) {
+    throw new AiClientError('PARSE_ERROR', '改动说明 changeNotes 须为 ≤5 条字符串');
+  }
+  return {
+    fullRewrite: obj.fullRewrite.trim(),
+    titleMatrix: obj.titleMatrix.map((t) => t.trim()),
+    coverPrompts: obj.coverPrompts.map((t) => t.trim()),
+    changeNotes: obj.changeNotes.map((t) => t.trim()),
+  };
+}
+
+/**
+ * 提取并解析改写模型返回的 JSON 结构（兼容 ```json 代码块包裹）。
+ * @param {string} rawContent
+ * @returns {{fullRewrite: string, titleMatrix: string[], coverPrompts: string[], changeNotes: string[]}}
+ */
+export function parseRewriteJsonResponse(rawContent) {
+  if (typeof rawContent !== 'string' || !rawContent.trim()) {
+    throw new AiClientError('PARSE_ERROR', '空响应内容');
+  }
+  let candidate = rawContent.trim();
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(candidate);
+  if (fenced) {
+    candidate = fenced[1].trim();
+  }
+  let obj;
+  try {
+    obj = JSON.parse(candidate);
+  } catch {
+    throw new AiClientError('PARSE_ERROR', 'JSON 解析失败');
+  }
+  return validateRewriteResult(obj);
+}
+
+/**
+ * 将后端改写代理的 HTTP 错误映射为中文错误分类。
+ * @param {number} status
+ * @param {string} [bodyText='']
+ * @returns {AiClientError}
+ */
+export function classifyRewriteHttpError(status, bodyText = '') {
+  if (status === 402) return new AiClientError('ENTITLEMENT_REQUIRED', `HTTP ${status}`);
+  if (status === 422) return new AiClientError('AI_VERIFY_FAILED', `HTTP ${status}`);
+  if (status === 429) return new AiClientError('RATE_LIMITED', `HTTP ${status}`);
+  if (status === 504) return new AiClientError('AI_TIMEOUT', `HTTP ${status}`);
+  if (status === 401 || status === 403) return new AiClientError('AUTH_INVALID', `HTTP ${status}`);
+  const lower = String(bodyText || '').toLowerCase();
+  if (lower.includes('entitlement') || lower.includes('402')) {
+    return new AiClientError('ENTITLEMENT_REQUIRED', `HTTP ${status}`);
+  }
+  return new AiClientError('CORS_OR_NETWORK', `HTTP ${status}`);
+}
+
+/**
+ * 经后端 AI 改写代理请求付费改写（T4；服务端在 T9 落地，本轮只做客户端调用层）。
+ * 成功时返回改写结果 + 客户端二次核验报告（服务端核验为准，客户端核验仅作展示
+ * 警示，不抛错）；失败时按后端错误码映射中文分类，额度是否扣减以后端为准。
+ * @param {{
+ *   backendBaseUrl: string,
+ *   deviceId: string,
+ *   deviceToken: string,
+ *   platform: import('../types.js').Platform,
+ *   contentHash: string,
+ *   sanitizedPayload: Record<string, any>,
+ *   fetchImpl?: typeof fetch,
+ *   signal?: AbortSignal,
+ *   timeoutMs?: number
+ * }} params
+ * @returns {Promise<{fullRewrite: string, titleMatrix: string[], coverPrompts: string[], changeNotes: string[], remainingCredits: number|null, verified: boolean, verification: ReturnType<typeof verifyRewriteOutput>}>}
+ */
+export async function requestRewriteViaProxy(params) {
+  const fetchFn = params.fetchImpl ?? globalThis.fetch;
+  const baseUrl = String(params.backendBaseUrl || '').replace(/\/+$/, '');
+  const timeoutMs = params.timeoutMs ?? REWRITE_TIMEOUT_MS;
+
+  return runWithCancellableTimeout(timeoutMs, params.signal, async (signal) => {
+    const resp = await fetchFn(`${baseUrl}/api/ai/rewrite`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Device-Id': params.deviceId,
+        'X-Device-Token': params.deviceToken,
+      },
+      body: JSON.stringify({
+        platform: params.platform,
+        contentHash: params.contentHash,
+        sanitizedPayload: params.sanitizedPayload,
+      }),
+      signal,
+    });
+
+    if (!resp.ok) {
+      let errText = '';
+      try {
+        errText = await resp.text();
+      } catch (readErr) {
+        if (signal.aborted) throw readErr;
+      }
+      throw classifyRewriteHttpError(resp.status, errText);
+    }
+
+    let bodyJson;
+    try {
+      bodyJson = await resp.json();
+    } catch (readErr) {
+      if (signal.aborted) throw readErr;
+      throw new AiClientError('PARSE_ERROR', '响应体非 JSON');
+    }
+
+    const rewrite = validateRewriteResult(bodyJson);
+    const verification = verifyRewriteOutput(rewrite, params.sanitizedPayload, params.platform);
+    return {
+      ...rewrite,
+      remainingCredits: typeof bodyJson.remainingCredits === 'number' ? bodyJson.remainingCredits : null,
+      verified: bodyJson.verified !== false,
+      verification,
+    };
+  }).catch((err) => {
+    if (err instanceof AiClientError) {
+      // 超时守卫统一抛 TIMEOUT；改写链路按 04 §6 文案转为 AI_TIMEOUT（付费次数未扣减）。
+      if (err.code === 'TIMEOUT') throw new AiClientError('AI_TIMEOUT', err.detail);
+      throw err;
+    }
+    if (err && typeof err === 'object' && /** @type {any} */ (err).name === 'AbortError') throw err;
+    throw new AiClientError('CORS_OR_NETWORK', err instanceof Error ? err.message : String(err));
+  });
 }
 
 /**
