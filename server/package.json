@@ -1,0 +1,1 @@
+{"description":"爆文质检官薄后端：支付与权益引擎 + AI 托管网关（零第三方依赖，Node 原生 http + node:sqlite）","engines":{"node":">=22.5.0"},"main":"src/server.js","name":"baowen-api","private":true,"scripts":{"check":"node --check src/server.js && node --check src/db.js && node --check src/config.js","start":"node --experimental-sqlite src/server.js"},"type":"module","version":"0.1.0"}
