@@ -330,7 +330,7 @@ export function renderPaywallModal(params) {
       syncBtn.textContent = '正在向支付方确认…';
       try {
         const latest = await params.onPollOrder(order.orderNo, { sync: true });
-        if (latest.status === 'PAID') {
+        if (latest.status === 'PAID' || latest.status === 'FULFILLED') {
           renderSuccess({ ...order, ...latest });
           return;
         }
@@ -360,7 +360,7 @@ export function renderPaywallModal(params) {
                 className: 'btn btn-ghost btn-sm',
                 onClick: async () => {
                   const latest = await params.onSimulatePaid(order.orderNo);
-                  if (latest.status === 'PAID') renderSuccess({ ...order, ...latest });
+                  if (latest.status === 'PAID' || latest.status === 'FULFILLED') renderSuccess({ ...order, ...latest });
                 },
               },
               ['模拟已支付（仅本地测试）'],
@@ -403,7 +403,7 @@ export function renderPaywallModal(params) {
       }
       try {
         const latest = await params.onPollOrder(order.orderNo);
-        if (latest.status === 'PAID') {
+        if (latest.status === 'PAID' || latest.status === 'FULFILLED') {
           renderSuccess({ ...order, ...latest });
         } else if (latest.status === 'CLOSED') {
           renderExpired(order);

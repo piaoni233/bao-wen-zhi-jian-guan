@@ -8,7 +8,23 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-const SCHEMA_VERSION = 1;
+/** T8 迁移：orders 表补 amt_pre_pay_id / pay_url（04 §4.1；status 枚举为 TEXT 值，无需改表）。 */
+const MIGRATIONS = [
+  {
+    version: 2,
+    /** @param {import('node:sqlite').DatabaseSync} db */
+    apply(db) {
+      const cols = db.prepare(`PRAGMA table_info(orders)`).all();
+      const names = new Set(cols.map((c) => c.name));
+      if (!names.has('amt_pre_pay_id')) {
+        db.exec(`ALTER TABLE orders ADD COLUMN amt_pre_pay_id TEXT NULL`);
+      }
+      if (!names.has('pay_url')) {
+        db.exec(`ALTER TABLE orders ADD COLUMN pay_url TEXT NULL`);
+      }
+    },
+  },
+];
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -94,11 +110,30 @@ export function openDatabase(dataDir) {
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA_SQL);
   const row = db.prepare('SELECT version FROM schema_version ORDER BY version DESC LIMIT 1').get();
-  if (!row) {
+  const current = row ? Number(row.version) : 0;
+  if (current < 1) {
     db.prepare('INSERT INTO schema_version (version, applied_at) VALUES (?, ?)').run(
-      SCHEMA_VERSION,
+      1,
       Date.now(),
     );
+  }
+  // 增量迁移（幂等；逐个应用缺失的版本）
+  for (const m of MIGRATIONS) {
+    const done = db.prepare('SELECT version FROM schema_version WHERE version = ?').get(m.version);
+    if (!done) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        m.apply(db);
+        db.prepare('INSERT INTO schema_version (version, applied_at) VALUES (?, ?)').run(
+          m.version,
+          Date.now(),
+        );
+        db.exec('COMMIT');
+      } catch (/** @type {any} */ err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    }
   }
   return db;
 }

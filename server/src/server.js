@@ -1,17 +1,26 @@
 // @ts-check
 /**
- * 爆文质检官薄后端入口（T7 骨架）。
+ * 爆文质检官薄后端入口（T8：支付接口按 AI按量付费 402 流程实现）。
  * 零第三方依赖：Node 原生 http + node:sqlite。
- * - GET /health 与 /api/health：健康检查（T7 验收项）。
- * - /api/device/token、/api/orders、/api/entitlements、/api/codes/redeem、
- *   /api/ai/rewrite、/api/alipay/notify：T8/T9 实现，本骨架返回 503 NOT_CONFIGURED。
+ * - GET /health 与 /api/health：健康检查。
+ * - POST /api/device/token：签发 HMAC 设备 Token（24h）。
+ * - POST /api/orders：建单 + precreate（402 + AmtPrePayId）。
+ * - POST /api/orders/:orderNo/verify：Payment-Proof 核销 + 幂等履约。
+ * - GET /api/orders/:orderNo：查单；sync=true 时调 alipay.trade.query 兜底。
+ * - POST /api/entitlements、/api/codes/redeem、/api/ai/rewrite：T9 实现，返回 503。
+ * - POST /api/alipay/notify：本流程无异步回调，不实现（404）。
  * - 异常统一脱敏为内部错误码，不透传上游响应与堆栈。
  */
 import { createServer } from 'node:http';
-import { config, subsystemStatus } from './config.js';
+import { config, isConfigured, subsystemStatus } from './config.js';
 import { openDatabase, audit } from './db.js';
+import { HttpError } from './pay/errors.js';
+import { normalizePem } from './pay/alipayClient.js';
+import { createGateway, createOrder, getOrder } from './pay/orderService.js';
+import { verifyOrder } from './pay/verifyHandler.js';
+import { authenticateDevice, issueDeviceToken, isValidDeviceId } from './pay/deviceAuth.js';
 
-const VERSION = '0.1.0-t7-skeleton';
+const VERSION = '0.2.0-t8';
 const MAX_BODY_BYTES = 64 * 1024;
 
 /** @type {import('node:sqlite').DatabaseSync} */
@@ -22,6 +31,34 @@ try {
   console.error(JSON.stringify({ level: 'error', event: 'db_open_failed' }));
   process.exit(1);
 }
+
+const hmacSecret = isConfigured(config.deviceHmacSecret) ? config.deviceHmacSecret : '';
+if (!hmacSecret) {
+  console.error(JSON.stringify({ level: 'warn', event: 'device_hmac_unconfigured' }));
+}
+
+/**
+ * 归一化 PEM，失败时记错并视作未配置（支付子系统降级为 503，不拖垮整服务）。
+ * @param {string} value
+ * @param {'private'|'public'} kind
+ */
+function safeNormalizePem(value, kind) {
+  try {
+    return normalizePem(value, kind);
+  } catch (/** @type {any} */ err) {
+    console.error(JSON.stringify({ level: 'error', event: 'alipay_key_invalid', kind, message: err.message }));
+    return '';
+  }
+}
+
+const gateway = createGateway({
+  gateway: config.alipayGateway,
+  appId: isConfigured(config.alipayAppId) ? config.alipayAppId : '',
+  privateKeyPem: safeNormalizePem(config.alipayAppPrivateKey, 'private'),
+  alipayPublicKeyPem: safeNormalizePem(config.alipayPublicKey, 'public'),
+  isProduction:
+    /openapi\.alipay\.com/.test(config.alipayGateway) && !config.alipayGateway.includes('sandbox'),
+});
 
 /**
  * @param {import('node:http').ServerResponse} res
@@ -77,19 +114,34 @@ function readBody(req) {
   });
 }
 
+/**
+ * 读 JSON 请求体（空体返回 {}；非法 JSON 抛 400）。
+ * @param {import('node:http').IncomingMessage} req
+ * @returns {Promise<Record<string, any>>}
+ */
+async function readJsonBody(req) {
+  const text = await readBody(req);
+  if (!text.trim()) return {};
+  try {
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('not an object');
+    }
+    return parsed;
+  } catch {
+    throw new HttpError(400, 'INVALID_JSON', '请求体不是合法 JSON', false);
+  }
+}
+
 const NOT_CONFIGURED = Object.freeze({
   code: 'NOT_CONFIGURED',
-  message: '后端骨架部署中，该接口尚未启用',
+  message: '该接口尚未启用',
   retryable: false,
 });
 
-/** T8/T9 才实现的接口：骨架阶段一律 503，不伪造成功响应。 */
+/** T9 才实现的接口：返回 503，不伪造成功响应。 */
 const STUB_ROUTES = new Set([
-  'POST /api/device/token',
-  'POST /api/orders',
-  'GET /api/orders',
-  'POST /api/alipay/notify',
-  'GET /api/entitlements',
+  'POST /api/entitlements',
   'POST /api/codes/redeem',
   'POST /api/ai/rewrite',
 ]);
@@ -106,7 +158,7 @@ const server = createServer(async (req, res) => {
     const url = new URL(req.url || '/', `http://${config.host}:${config.port}`);
     const path = url.pathname.replace(/\/+$/, '') || '/';
     const method = req.method || 'GET';
-    const routeKey = `${method} ${path.startsWith('/api/orders/') ? '/api/orders' : path}`;
+    const segments = path.split('/').filter(Boolean);
 
     if ((path === '/health' || path === '/api/health') && method === 'GET') {
       const dbOk = (() => {
@@ -126,7 +178,62 @@ const server = createServer(async (req, res) => {
       return;
     }
 
-    if (STUB_ROUTES.has(routeKey)) {
+    // POST /api/device/token：签发 HMAC 设备 Token（无需鉴权；deviceId 格式校验）
+    if (method === 'POST' && path === '/api/device/token') {
+      const body = await readJsonBody(req);
+      if (!hmacSecret) {
+        sendJson(res, 503, NOT_CONFIGURED);
+        return;
+      }
+      if (!isValidDeviceId(body.deviceId)) {
+        throw new HttpError(400, 'INVALID_DEVICE', '设备标识无效', false);
+      }
+      sendJson(res, 200, issueDeviceToken(body.deviceId.trim(), hmacSecret));
+      return;
+    }
+
+    // POST /api/orders：建单 + precreate
+    if (method === 'POST' && path === '/api/orders') {
+      const deviceId = authenticateDevice(req, hmacSecret);
+      const body = await readJsonBody(req);
+      const result = await createOrder(db, gateway, {
+        deviceId,
+        skuId: body.skuId,
+        contentHash: body.contentHash ?? null,
+        clientRequestId: body.clientRequestId ?? null,
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    // POST /api/orders/:orderNo/verify：Payment-Proof 核销 + 履约
+    if (method === 'POST' && segments.length === 4 && segments[0] === 'api' && segments[1] === 'orders' && segments[3] === 'verify') {
+      const deviceId = authenticateDevice(req, hmacSecret);
+      const body = await readJsonBody(req);
+      const result = await verifyOrder(db, gateway, {
+        orderNo: decodeURIComponent(segments[2]),
+        deviceId,
+        paymentProof: body.paymentProof,
+        tradeNo: body.tradeNo ?? null,
+        clientSession: body.clientSession ?? null,
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    // GET /api/orders/:orderNo：查单；sync=true 调支付宝主动查单
+    if (method === 'GET' && segments.length === 3 && segments[0] === 'api' && segments[1] === 'orders') {
+      const deviceId = authenticateDevice(req, hmacSecret);
+      const result = await getOrder(db, gateway, {
+        orderNo: decodeURIComponent(segments[2]),
+        deviceId,
+        sync: url.searchParams.get('sync') === 'true',
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (STUB_ROUTES.has(`${method} ${path}`)) {
       // 读掉请求体，避免客户端挂起；内容直接丢弃。
       try {
         await readBody(req);
@@ -139,9 +246,21 @@ const server = createServer(async (req, res) => {
 
     sendJson(res, 404, { code: 'NOT_FOUND', message: '接口不存在', retryable: false });
   } catch (/** @type {any} */ err) {
-    console.error(JSON.stringify({ level: 'error', event: 'request_failed' }));
+    // 只记错误码与截断后的消息（不记上游响应体与堆栈，防密钥/原文泄漏到日志）。
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'request_failed',
+        code: err?.code ?? err?.name ?? 'unknown',
+        message: String(err?.message ?? '').slice(0, 200),
+      }),
+    );
     if (!res.headersSent) {
-      sendJson(res, 500, { code: 'UNKNOWN_ERROR', message: '请求失败，请稍后重试', retryable: true });
+      if (err instanceof HttpError) {
+        sendJson(res, err.status, { code: err.code, message: err.message, retryable: err.retryable });
+      } else {
+        sendJson(res, 500, { code: 'UNKNOWN_ERROR', message: '请求失败，请稍后重试', retryable: true });
+      }
     }
   }
 });

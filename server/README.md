@@ -4,9 +4,16 @@
 
 ## 目录
 
-- `src/server.js` — HTTP 入口：健康检查 + T8/T9 占位路由（503）
-- `src/db.js` — SQLite 建库（06 §3，WAL 模式）
-- `src/config.js` — 环境变量读取；`PLACEHOLDER_` 开头的值视为未配置
+- `src/server.js` — HTTP 入口：健康检查 + T8 支付路由（T9 占位仍返回 503）
+- `src/db.js` — SQLite 建库与迁移（06 §3；schema v2：orders 补 `amt_pre_pay_id` / `pay_url`）
+- `src/config.js` — 环境变量读取；`PLACEHOLDER_` 开头的值视为未配置；PEM 以 `\n` 转义存单行
+- `src/pay/alipayClient.js` — 支付宝网关客户端（RSA2 签名/验签、precreate/verify/trade.query）
+- `src/pay/orderService.js` — SKU 表、建单 + precreate、查单 + 主动查单兜底、同一事务履约
+- `src/pay/verifyHandler.js` — Payment-Proof 解码与 verify 核销（金额/service 一致性校验、幂等）
+- `src/pay/codeIssuer.js` — 服务端兑换码生成（与前端 codeFormat / redeem-code-kit 同格式）
+- `src/pay/deviceAuth.js` — HMAC 设备 Token 签发与校验（24h）
+- `src/pay/errors.js` — HttpError / AlipayError
+- `tests/` — node:test 单元测试（mock 网关，不联网）
 
 ## 本地运行
 
@@ -14,6 +21,22 @@
 DATA_DIR=/tmp/baowen-data node --experimental-sqlite src/server.js
 curl 127.0.0.1:8082/health
 ```
+
+## 测试
+
+```sh
+npm test        # node --experimental-sqlite --test tests/
+npm run check   # node --check 全部源码文件
+```
+
+## 支付流程（AI按量付费 402，T8）
+
+`POST /api/orders`（SKU 查价 → 防重复 → precreate → 返回 `amtPrePayId`）
+→ 用户在支付宝完成支付 →
+`POST /api/orders/:orderNo/verify`（Payment-Proof 解码 → verify 核销 →
+金额/out_trade_no 校验 → 同一事务内履约 → `FULFILLED`）；
+`GET /api/orders/:orderNo?sync=true` 调 `alipay.trade.query` 兜底（需已配支付宝公钥）。
+本流程无 notify 异步回调，`POST /api/alipay/notify` 不实现。
 
 ## 环境变量（见 EC2 /etc/baowen/env，占位值由父级另外安排落盘）
 
