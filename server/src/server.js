@@ -1,13 +1,15 @@
 // @ts-check
 /**
- * 爆文质检官薄后端入口（T8：支付接口按 AI按量付费 402 流程实现）。
+ * 爆文质检官薄后端入口（T9：发码、权益与 AI 改写代理接口）。
  * 零第三方依赖：Node 原生 http + node:sqlite。
  * - GET /health 与 /api/health：健康检查。
  * - POST /api/device/token：签发 HMAC 设备 Token（24h）。
  * - POST /api/orders：建单 + precreate（402 + AmtPrePayId）。
  * - POST /api/orders/:orderNo/verify：Payment-Proof 核销 + 幂等履约。
  * - GET /api/orders/:orderNo：查单；sync=true 时调 alipay.trade.query 兜底。
- * - POST /api/entitlements、/api/codes/redeem、/api/ai/rewrite：T9 实现，返回 503。
+ * - GET /api/entitlements：查询设备权益快照（query contentHash 可选）。
+ * - POST /api/codes/redeem：兑换码核销（同一 SQLite 事务内标已用 + 累加余量）。
+ * - POST /api/ai/rewrite：付费改写代理（权益预扣/退还 + 设备并发锁 + 核验重试 + 日 Token 熔断）。
  * - POST /api/alipay/notify：本流程无异步回调，不实现（404）。
  * - 异常统一脱敏为内部错误码，不透传上游响应与堆栈。
  */
@@ -19,8 +21,11 @@ import { normalizePem } from './pay/alipayClient.js';
 import { createGateway, createOrder, getOrder } from './pay/orderService.js';
 import { verifyOrder } from './pay/verifyHandler.js';
 import { authenticateDevice, issueDeviceToken, isValidDeviceId } from './pay/deviceAuth.js';
+import { redeemCode } from './pay/codeService.js';
+import { getEntitlementSnapshot } from './entitlement/service.js';
+import { handleRewrite } from './ai/rewriteHandler.js';
 
-const VERSION = '0.2.0-t8';
+const VERSION = '0.3.0-t9';
 const MAX_BODY_BYTES = 64 * 1024;
 
 /** @type {import('node:sqlite').DatabaseSync} */
@@ -139,13 +144,6 @@ const NOT_CONFIGURED = Object.freeze({
   retryable: false,
 });
 
-/** T9 才实现的接口：返回 503，不伪造成功响应。 */
-const STUB_ROUTES = new Set([
-  'POST /api/entitlements',
-  'POST /api/codes/redeem',
-  'POST /api/ai/rewrite',
-]);
-
 const server = createServer(async (req, res) => {
   try {
     applyCors(req, res);
@@ -233,14 +231,35 @@ const server = createServer(async (req, res) => {
       return;
     }
 
-    if (STUB_ROUTES.has(`${method} ${path}`)) {
-      // 读掉请求体，避免客户端挂起；内容直接丢弃。
-      try {
-        await readBody(req);
-      } catch {
-        /* 忽略：骨架阶段只返回 503 */
-      }
-      sendJson(res, 503, NOT_CONFIGURED);
+    // GET /api/entitlements：查询设备权益快照（query contentHash 可选）
+    if (method === 'GET' && path === '/api/entitlements') {
+      const deviceId = authenticateDevice(req, hmacSecret);
+      const contentHash = url.searchParams.get('contentHash') || undefined;
+      const result = getEntitlementSnapshot(db, deviceId, contentHash);
+      sendJson(res, 200, result);
+      return;
+    }
+
+    // POST /api/codes/redeem：兑换码核销
+    if (method === 'POST' && path === '/api/codes/redeem') {
+      const deviceId = authenticateDevice(req, hmacSecret);
+      const body = await readJsonBody(req);
+      const result = redeemCode(db, { deviceId, code: body.code });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    // POST /api/ai/rewrite：付费改写代理
+    if (method === 'POST' && path === '/api/ai/rewrite') {
+      const deviceId = authenticateDevice(req, hmacSecret);
+      const body = await readJsonBody(req);
+      const result = await handleRewrite(db, {
+        deviceId,
+        platform: body.platform,
+        contentHash: body.contentHash,
+        sanitizedPayload: body.sanitizedPayload,
+      });
+      sendJson(res, 200, result);
       return;
     }
 
