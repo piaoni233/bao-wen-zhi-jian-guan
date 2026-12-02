@@ -280,4 +280,31 @@ describe('proxyService', () => {
       (e) => e instanceof HttpError && e.status === 503 && e.code === 'NOT_CONFIGURED',
     );
   });
+
+  it('改写输出泄露未脱敏隐私（手机号/邮箱）：重试后仍失败抛 422 且 verifySummary 含 piiLeakCount', async () => {
+    const leaked = {
+      ...makeValidXhsRewrite(),
+      fullRewrite:
+        makeValidXhsRewrite().fullRewrite + ' 欢迎联系 13800001234 或 leak@example.test 获取清单。',
+    };
+    const mockFetch = async () =>
+      makeOpenAiResponse(JSON.stringify(leaked), { prompt_tokens: 400, completion_tokens: 200 });
+
+    /** @type {any} */
+    let caught = null;
+    try {
+      await requestAiRewrite(
+        db,
+        { platform: 'xhs', sanitizedPayload: makeXhsPayload() },
+        { ...MOCK_CONFIG, fetchImpl: /** @type {any} */ (mockFetch), nowFn: () => fixedNow },
+      );
+    } catch (e) {
+      caught = e;
+    }
+    assert.ok(caught instanceof HttpError);
+    assert.equal(caught.status, 422);
+    assert.equal(caught.code, 'AI_VERIFY_FAILED');
+    assert.ok(caught.verifySummary);
+    assert.equal(caught.verifySummary.piiLeakCount, 2);
+  });
 });

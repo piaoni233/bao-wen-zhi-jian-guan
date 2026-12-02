@@ -15,6 +15,7 @@ import { getCredits, refundCredit } from '../src/entitlement/service.js';
 import { getLedgerDay, recordTokenUsage } from '../src/ai/proxyService.js';
 import { handleRewrite } from '../src/ai/rewriteHandler.js';
 import { HttpError } from '../src/pay/errors.js';
+import { unwrapDraftTag } from '../../src/ai/prompt.js';
 
 const DEVICE_ID = '11111111-2222-4333-8444-555555555555';
 const HASH = 'c'.repeat(64);
@@ -319,5 +320,70 @@ describe('rewriteHandler', () => {
     assert.equal(r1.remainingCredits, 1);
     // 只扣了 1 次，没有因并发被多扣
     assert.equal(getCredits(db, DEVICE_ID), 1);
+  });
+
+  it('入参校验：maskedOriginalText 非字符串时返回 400 INVALID_PAYLOAD', async () => {
+    for (const badField of [123, null, ['abc'], { text: 'x' }]) {
+      await assert.rejects(
+        handleRewrite(
+          db,
+          {
+            deviceId: DEVICE_ID,
+            platform: 'zhihu',
+            contentHash: HASH,
+            sanitizedPayload: { ...makePayload(), maskedOriginalText: badField },
+          },
+          { lockSet },
+        ),
+        (e) => e instanceof HttpError && e.status === 400 && e.code === 'INVALID_PAYLOAD',
+      );
+    }
+  });
+
+  it('服务端兜底截断：超长 maskedOriginalText（>4500 字）被重新截断至 ≤4500 并写回 isTruncated=true', async () => {
+    seedUnlock(db, DEVICE_ID, HASH, 0);
+    const headParas = Array.from({ length: 12 }, (_, i) => `开头段落${i + 1}：` + '背景铺垫内容过长需要精简。'.repeat(10));
+    const filler = Array.from({ length: 24 }, (_, i) => `过渡段落${i + 1}：` + '常规说明与日常案例补充描述。'.repeat(10));
+    const issuePara = '关键问题段：这里开头铺垫太长且缺少收藏率 12% 的结构化清单总结。';
+    const tailParas = Array.from({ length: 8 }, (_, i) => `结尾段落${i + 1}：` + '文末回顾与行动建议总结。'.repeat(10));
+    const oversizedInner = [...headParas, ...filler, issuePara, ...filler, ...tailParas].join('\n');
+    assert.ok([...oversizedInner].length > 4500);
+
+    /** @type {any} */
+    let receivedPayload = null;
+    const mockProxyFn = async (_db, { sanitizedPayload }) => {
+      receivedPayload = sanitizedPayload;
+      return {
+        rewrite: makeValidZhihuRewrite(),
+        verified: /** @type {const} */ (true),
+        attempts: 1,
+        usage: { promptTokens: 500, completionTokens: 250 },
+      };
+    };
+
+    const res = await handleRewrite(
+      db,
+      {
+        deviceId: DEVICE_ID,
+        platform: 'zhihu',
+        contentHash: HASH,
+        sanitizedPayload: {
+          ...makePayload(),
+          maskedOriginalText: `<draft>\n${oversizedInner}\n</draft>`,
+          isTruncated: false,
+        },
+      },
+      { lockSet, proxyFn: mockProxyFn },
+    );
+
+    assert.equal(res.verified, true);
+    assert.ok(receivedPayload);
+    assert.equal(receivedPayload.isTruncated, true);
+    assert.ok(receivedPayload.maskedOriginalText.startsWith('<draft>\n'));
+    assert.ok(receivedPayload.maskedOriginalText.endsWith('\n</draft>'));
+    const truncatedInner = unwrapDraftTag(receivedPayload.maskedOriginalText);
+    assert.ok([...truncatedInner].length <= 4500);
+    assert.ok(truncatedInner.includes('\n[略]\n'));
+    assert.ok(truncatedInner.includes('关键问题段：这里开头铺垫太长'));
   });
 });

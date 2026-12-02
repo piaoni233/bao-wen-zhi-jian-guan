@@ -16,6 +16,9 @@ import {
   AI_REWRITE_SYSTEM_PROMPT,
   AI_REWRITE_SYSTEM_PROMPT_XHS,
   REWRITE_MODEL_CONFIG,
+  maskTextForAiRewrite,
+  truncateOriginalText,
+  unwrapDraftTag,
   buildSanitizedRewritePayload,
   buildRewriteMessages,
 } from '../../src/ai/prompt.js';
@@ -81,11 +84,20 @@ describe('T4 rewrite prompt + verifier + proxy client', () => {
   it('改写系统提示词按平台切换术语（知乎禁笔记/封面/点赞，小红书禁回答/赞同）', () => {
     expect(AI_REWRITE_SYSTEM_PROMPT).toContain('知乎术语');
     expect(AI_REWRITE_SYSTEM_PROMPT).toContain('请补充真实出处');
+    expect(AI_REWRITE_SYSTEM_PROMPT).toContain('maskedOriginalText');
+    expect(AI_REWRITE_SYSTEM_PROMPT).toContain('<draft>');
+    expect(AI_REWRITE_SYSTEM_PROMPT).toContain('[已脱敏]');
+    expect(AI_REWRITE_SYSTEM_PROMPT).not.toContain('你没有收到原文全文');
     expect(AI_REWRITE_SYSTEM_PROMPT_XHS).toContain('小红书术语');
     expect(AI_REWRITE_SYSTEM_PROMPT_XHS).toContain('开头钩子');
     expect(AI_REWRITE_SYSTEM_PROMPT_XHS).toContain('结尾互动引导');
+    expect(AI_REWRITE_SYSTEM_PROMPT_XHS).toContain('maskedOriginalText');
+    expect(AI_REWRITE_SYSTEM_PROMPT_XHS).toContain('<draft>');
+    expect(AI_REWRITE_SYSTEM_PROMPT_XHS).toContain('[已脱敏]');
+    expect(AI_REWRITE_SYSTEM_PROMPT_XHS).not.toContain('你没有收到原文全文');
     expect(REWRITE_MODEL_CONFIG.temperature).toBe(0.7);
     expect(REWRITE_MODEL_CONFIG.maxTokens).toBe(2500);
+    expect(REWRITE_MODEL_CONFIG.maxInputChars).toBe(4500);
   });
 
   it('改写脱敏载荷只含白名单字段，不含原始全文与 Key', () => {
@@ -126,6 +138,7 @@ describe('T4 rewrite prompt + verifier + proxy client', () => {
         unverifiedSources: [],
         termViolations: [],
         lengthIssues: [],
+        piiLeaks: [],
       });
     }
   });
@@ -284,5 +297,110 @@ describe('T4 rewrite prompt + verifier + proxy client', () => {
         timeoutMs: 50,
       }),
     ).rejects.toMatchObject({ code: 'AI_TIMEOUT' });
+  });
+
+  it('草稿含手机号/邮箱/身份证号/微信号/私密链接时全量替换为 [已脱敏]，载荷中无任何原始敏感信息', () => {
+    const rawBody = [
+      '先说结论：这一周的减脂餐总共花了 95 块。',
+      '有需要可以联系手机 13800001234 或 139-0000-5678，邮箱 demo.user@example.test。',
+      '证件号 11010519900101123X，加微信号：alice_wx99 或 微信：bob_demo2026，旧号 wxid_demo12345 和 wx_helper88。',
+      '食谱私密分享链接 https://share.example.test/doc?id=1&token=demo9876&pwd=abcd 请勿转发。',
+      '普通公开文章链接 https://zhihu.com/question/123456 可正常保留。',
+    ].join('\n');
+    const draftResult = checkXhsDraft({
+      title: '打工人一周减脂餐花了 95 块',
+      coverText: '一周减脂餐 95 块',
+      body: rawBody,
+    });
+    const payload = buildSanitizedRewritePayload({
+      platform: 'xhs',
+      contentHash: 'draft-pii-test',
+      draft: draftResult,
+      originalText: rawBody,
+    });
+
+    expect(payload.isTruncated).toBe(false);
+    expect(payload.maskedOriginalText.startsWith('<draft>\n')).toBe(true);
+    expect(payload.maskedOriginalText.endsWith('\n</draft>')).toBe(true);
+    expect(payload.maskedOriginalText).toContain('[已脱敏]');
+    expect(payload.maskedOriginalText).toContain('https://zhihu.com/question/123456');
+
+    const serialized = JSON.stringify(payload);
+    for (const secret of [
+      '13800001234',
+      '139-0000-5678',
+      'demo.user@example.test',
+      '11010519900101123X',
+      'alice_wx99',
+      'bob_demo2026',
+      'wxid_demo12345',
+      'wx_helper88',
+      'token=demo9876',
+      'pwd=abcd',
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+
+    // 单独验证 maskTextForAiRewrite 不误伤非敏感短号与常规数字
+    expect(maskTextForAiRewrite('客服 10086，热线 400-800-8888，2026 年共花费 95 块')).toBe(
+      '客服 10086，热线 400-800-8888，2026 年共花费 95 块',
+    );
+  });
+
+  it('超长草稿（>4500 字）截断为 ≤4500 字并置 isTruncated=true、含 [略] 且保留问题段；短草稿不截断', () => {
+    const headParas = Array.from({ length: 12 }, (_, i) => `首部第${i + 1}段：` + '减脂餐基础准备工作与食材清洗说明。'.repeat(7));
+    const fillerBefore = Array.from({ length: 20 }, (_, i) => `无关过渡第${i + 1}段：` + '今天天气晴朗微风习习适合出门散步放松心情。'.repeat(6));
+    const issuePara =
+      '核心问题段：关于调料价格预算明细与蛋白质信源出处补充说明，每顿花费 12 块且所有估算都需要标清来源。';
+    const fillerAfter = Array.from({ length: 20 }, (_, i) => `无关记录第${i + 1}段：` + '周末整理厨房收纳盒和餐具摆放习惯分享。'.repeat(6));
+    const tailParas = Array.from({ length: 8 }, (_, i) => `结尾第${i + 1}段：` + '互动提问与收藏引导总结模板。'.repeat(6));
+    const longBody = [...headParas, ...fillerBefore, issuePara, ...fillerAfter, ...tailParas].join('\n');
+    expect([...longBody].length).toBeGreaterThan(4500);
+
+    const draftResult = checkXhsDraft({
+      title: '打工人一周减脂餐攻略',
+      coverText: '减脂餐攻略',
+      body: longBody,
+    });
+    const customDraft = {
+      ...draftResult,
+      coreIssues: ['调料价格预算明细不清，缺少信源出处'],
+    };
+    const longPayload = buildSanitizedRewritePayload({
+      platform: 'xhs',
+      contentHash: 'draft-long-test',
+      draft: customDraft,
+      originalText: longBody,
+    });
+
+    expect(longPayload.isTruncated).toBe(true);
+    expect(longPayload.maskedOriginalText.startsWith('<draft>\n')).toBe(true);
+    expect(longPayload.maskedOriginalText.endsWith('\n</draft>')).toBe(true);
+    const inner = unwrapDraftTag(longPayload.maskedOriginalText);
+    expect([...inner].length).toBeLessThanOrEqual(4500);
+    expect(inner).toContain('\n[略]\n');
+    expect(inner).toContain('核心问题段：关于调料价格预算明细与蛋白质信源出处补充说明');
+
+    // 短草稿（≤4500 字）不截断
+    const shortRes = truncateOriginalText('这是一段 100 字以内的短草稿正文。', ['开头缺少钩子']);
+    expect(shortRes.isTruncated).toBe(false);
+    expect(shortRes.text).not.toContain('[略]');
+
+    // buildRewriteMessages：有 maskedOriginalText 时补充说明，无该字段时保持原措辞
+    const draftMsgs = buildRewriteMessages('xhs', longPayload);
+    expect(draftMsgs[1].content).toContain('maskedOriginalText');
+    expect(draftMsgs[1].content).toContain('脱敏后的原文全文');
+  });
+
+  it('复盘模式载荷省略 maskedOriginalText 与 isTruncated 字段，且用户消息保持原措辞', () => {
+    const { zhihu, xhs } = buildGoldenPayloads();
+    expect('maskedOriginalText' in zhihu).toBe(false);
+    expect('isTruncated' in zhihu).toBe(false);
+    expect('maskedOriginalText' in xhs).toBe(false);
+    expect('isTruncated' in xhs).toBe(false);
+
+    const reviewMsgs = buildRewriteMessages('zhihu', zhihu);
+    expect(reviewMsgs[1].content).toContain('以下是本次知乎回答改写的确定性诊断摘要（请勿重算或编造数字）：');
+    expect(reviewMsgs[1].content).not.toContain('maskedOriginalText 即脱敏后的原文全文');
   });
 });

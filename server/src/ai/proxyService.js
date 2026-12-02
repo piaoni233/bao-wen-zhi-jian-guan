@@ -190,6 +190,7 @@ async function callChatCompletion({ baseUrl, apiKey, model, messages, timeoutMs,
  *     unverifiedSourceCount: number,
  *     termViolationCount: number,
  *     lengthIssueCount: number,
+ *     piiLeakCount: number,
  *   }
  * }}
  */
@@ -206,6 +207,7 @@ function parseAndVerify(rawContent, sanitizedPayload, platform) {
         unverifiedSourceCount: 0,
         termViolationCount: 0,
         lengthIssueCount: 0,
+        piiLeakCount: 0,
       },
     };
   }
@@ -220,6 +222,7 @@ function parseAndVerify(rawContent, sanitizedPayload, platform) {
         unverifiedSourceCount: verification.unverifiedSources.length,
         termViolationCount: verification.termViolations.length,
         lengthIssueCount: verification.lengthIssues.length,
+        piiLeakCount: verification.piiLeaks.length,
       },
     };
   }

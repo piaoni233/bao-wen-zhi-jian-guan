@@ -268,6 +268,7 @@ export async function bootstrapApp(root, deps = {}) {
           platform,
           contentHash: state.currentContentHash,
           draft: state.currentDraftResult,
+          originalText: state.currentDraftInput.body,
         });
       } else if (state.currentMetrics && state.currentDiagnosis) {
         payload = buildSanitizedRewritePayload({

@@ -19,6 +19,12 @@ import {
   reserveCredit,
 } from '../entitlement/service.js';
 import { requestAiRewrite } from './proxyService.js';
+import {
+  REWRITE_MODEL_CONFIG,
+  truncateOriginalText,
+  unwrapDraftTag,
+  wrapDraftTag,
+} from '../../../src/ai/prompt.js';
 
 const VALID_PLATFORMS = new Set(['zhihu', 'xhs']);
 
@@ -72,6 +78,12 @@ export async function handleRewrite(db, input, options = {}) {
   if (!isPlainObject(sanitizedPayload)) {
     throw new HttpError(400, 'INVALID_PAYLOAD', '改写载荷格式无效', false);
   }
+  if (
+    sanitizedPayload.maskedOriginalText !== undefined &&
+    typeof sanitizedPayload.maskedOriginalText !== 'string'
+  ) {
+    throw new HttpError(400, 'INVALID_PAYLOAD', '改写载荷 maskedOriginalText 必须为字符串', false);
+  }
 
   const cleanDeviceId = deviceId.trim();
   const cleanHash = contentHash.trim();
@@ -119,11 +131,28 @@ export async function handleRewrite(db, input, options = {}) {
       );
     }
 
+    // 服务端兜底截断：若草稿原文去 <draft> 标签后超过 4500 字，按 coreIssues 重新截断并写回 isTruncated=true
+    let effectivePayload = sanitizedPayload;
+    if (typeof sanitizedPayload.maskedOriginalText === 'string') {
+      const unwrapped = unwrapDraftTag(sanitizedPayload.maskedOriginalText);
+      if ([...unwrapped].length > REWRITE_MODEL_CONFIG.maxInputChars) {
+        const coreIssues = Array.isArray(sanitizedPayload.diagnosis?.coreIssues)
+          ? sanitizedPayload.diagnosis.coreIssues.filter((x) => typeof x === 'string')
+          : [];
+        const truncated = truncateOriginalText(unwrapped, coreIssues);
+        effectivePayload = {
+          ...sanitizedPayload,
+          maskedOriginalText: wrapDraftTag(truncated.text),
+          isTruncated: true,
+        };
+      }
+    }
+
     const callProxy = options.proxyFn ?? requestAiRewrite;
     try {
       const result = await callProxy(
         db,
-        { platform: typedPlatform, sanitizedPayload },
+        { platform: typedPlatform, sanitizedPayload: effectivePayload },
         options.proxyOptions,
       );
 

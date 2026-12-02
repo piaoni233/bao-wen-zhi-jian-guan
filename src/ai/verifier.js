@@ -1,5 +1,7 @@
 // @ts-check
 
+import { AI_PII_PATTERNS, AI_PRIVATE_URL_RE, unwrapDraftTag } from './prompt.js';
+
 /**
  * AI 输出确定性核验器（详细设计 §7.5）
  * 防幻觉防线：
@@ -527,11 +529,12 @@ export function splitTextWithUnverifiedMarks(text, unverifiedTokens, unverifiedS
 
 // ---------------------------------------------------------------------------
 // T4：付费改写输出核验（详细设计 05 §3.5）
-// - 数字核验：复用 findUnverifiedTokensInText（数字必须来自输入载荷）
+// - 数字核验：复用 findUnverifiedTokensInText（数字必须来自输入载荷，含 maskedOriginalText）
 // - 出处核验：复用 findUnverifiedSourceClaims
 // - 平台术语核验：知乎改写禁「笔记/封面/点赞」，小红书改写禁「回答/赞同」
-// - 长度核验：fullRewrite 200–3000 字；titleMatrix 恰好 3 个；coverPrompts 恰好 2 个；
-//   changeNotes ≤5 条，每条 ≤40 字
+// - 隐私复检：findPiiLeaks 拦截未脱敏的手机号/邮箱/身份证号/微信号形态
+// - 长度核验：fullRewrite 200–3000 字；有 maskedOriginalText 时还须在原文 0.6–2.0 倍内；
+//   titleMatrix 恰好 3 个；coverPrompts 恰好 2 个；changeNotes ≤5 条，每条 ≤40 字
 // ---------------------------------------------------------------------------
 
 /** 知乎改写中禁用的其他平台术语。 */
@@ -552,7 +555,39 @@ export function findPlatformTermViolations(text, platform) {
 }
 
 /**
- * 对改写输出 RewriteResult 做完整核验（数字 + 出处 + 术语 + 长度）。
+ * 检测文本中未脱敏的隐私信息（手机号、邮箱、身份证号、微信号形态；与 maskTextForAiRewrite 共用正则）。
+ * 不误伤 10086、400 电话、年份、纯示例短号或已脱敏占位符。
+ * @param {string} text
+ * @returns {string[]}
+ */
+export function findPiiLeaks(text) {
+  if (typeof text !== 'string' || !text) return [];
+  /** @type {Array<{ start: number, end: number, match: string }>} */
+  const hits = [];
+  // 与 maskTextForAiRewrite 同一套脱敏规则（含私密链接），避免复检漏项
+  const patterns = [...AI_PII_PATTERNS, AI_PRIVATE_URL_RE];
+  for (const pattern of patterns) {
+    const re = new RegExp(pattern.source, pattern.flags);
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      const start = m.index;
+      const end = start + m[0].length;
+      if (!hits.some((h) => start >= h.start && end <= h.end)) {
+        hits.push({ start, end, match: m[0] });
+      }
+    }
+  }
+  hits.sort((a, b) => a.start - b.start);
+  /** @type {string[]} */
+  const leaks = [];
+  for (const h of hits) {
+    if (!leaks.includes(h.match)) leaks.push(h.match);
+  }
+  return leaks;
+}
+
+/**
+ * 对改写输出 RewriteResult 做完整核验（数字 + 出处 + 术语 + 隐私复检 + 长度/字数比）。
  * @param {{fullRewrite: string, titleMatrix: string[], coverPrompts: string[], changeNotes: string[]}} rewrite
  * @param {any} payload 改写脱敏载荷（buildSanitizedRewritePayload 产物）
  * @param {import('../types.js').Platform} platform
@@ -562,6 +597,7 @@ export function findPlatformTermViolations(text, platform) {
  *   unverifiedSources: string[],
  *   termViolations: string[],
  *   lengthIssues: string[],
+ *   piiLeaks: string[],
  * }}
  */
 export function verifyRewriteOutput(rewrite, payload, platform) {
@@ -580,6 +616,8 @@ export function verifyRewriteOutput(rewrite, payload, platform) {
   const unverifiedSources = [];
   /** @type {string[]} */
   const termViolations = [];
+  /** @type {string[]} */
+  const piiLeaks = [];
   for (const text of texts) {
     for (const t of findUnverifiedTokensInText(text, allowed)) {
       if (!unverifiedNumbers.includes(t)) unverifiedNumbers.push(t);
@@ -590,6 +628,9 @@ export function verifyRewriteOutput(rewrite, payload, platform) {
     for (const v of findPlatformTermViolations(text, platform)) {
       if (!termViolations.includes(v)) termViolations.push(v);
     }
+    for (const leak of findPiiLeaks(text)) {
+      if (!piiLeaks.includes(leak)) piiLeaks.push(leak);
+    }
   }
 
   /** @type {string[]} */
@@ -597,6 +638,18 @@ export function verifyRewriteOutput(rewrite, payload, platform) {
   const fullLen = [...(rewrite.fullRewrite || '')].length;
   if (fullLen < 200 || fullLen > 3000) {
     lengthIssues.push(`改写全文 ${fullLen} 字，不在 200–3000 字范围内`);
+  }
+  if (typeof payload?.maskedOriginalText === 'string') {
+    const origLen = [...unwrapDraftTag(payload.maskedOriginalText)].length;
+    // 上限 2.0 倍（非 1.5）：短草稿按提示词要求加钩子、结构与互动引导后正常扩写到 1.5–2 倍，
+    // 且 200 字绝对下限与 1.5 倍上限在数学上不兼容（原文 <133 字时任何合法改写都超 1.5 倍）；
+    // 长原文仍受 3000 字绝对上限约束，防注水能力保留。
+    if (origLen > 0 && (fullLen * 10 < origLen * 6 || fullLen * 10 > origLen * 20)) {
+      const ratio = (fullLen / origLen).toFixed(2);
+      lengthIssues.push(
+        `改写全文 ${fullLen} 字与原文 ${origLen} 字之比为 ${ratio}，不在 0.6–2.0 倍范围内`,
+      );
+    }
   }
   if (!Array.isArray(rewrite.titleMatrix) || rewrite.titleMatrix.length !== 3) {
     lengthIssues.push(`备选标题应为 3 个，实际 ${Array.isArray(rewrite.titleMatrix) ? rewrite.titleMatrix.length : 0} 个`);
@@ -619,10 +672,12 @@ export function verifyRewriteOutput(rewrite, payload, platform) {
       unverifiedNumbers.length === 0 &&
       unverifiedSources.length === 0 &&
       termViolations.length === 0 &&
-      lengthIssues.length === 0,
+      lengthIssues.length === 0 &&
+      piiLeaks.length === 0,
     unverifiedNumbers,
     unverifiedSources,
     termViolations,
     lengthIssues,
+    piiLeaks,
   };
 }

@@ -17,6 +17,8 @@ import {
   verifyAiOutputNumbers,
   verifyAiOutputSources,
   splitTextWithUnverifiedMarks,
+  findPiiLeaks,
+  verifyRewriteOutput,
 } from '../../src/ai/verifier.js';
 import {
   classifyHttpError,
@@ -303,5 +305,135 @@ describe('ai/* (sanitized payload, verifier, client error mapping)', () => {
     const legitSourceCheck = verifyAiOutputSources(legitOutput, payloadWithSource);
     expect(legitSourceCheck.hasUnverifiedSources).toBe(false);
     expect(legitSourceCheck.unverifiedSources).toEqual([]);
+  });
+
+  it('allows numbers from maskedOriginalText while blocking numbers absent from payload', () => {
+    const originalBody =
+      '去年我用 187 块预算做了一周备菜，实际称重鸡胸肉 625 克，每天只花 23 分钟准备。' +
+      '为了控制成本，所有食材都在早市一次性采购，再分装成餐盒放进冰箱冷藏，周中直接加热即可。'.repeat(6);
+    const payload = {
+      platform: 'xhs',
+      mode: 'rewrite',
+      contentHash: 'orig-num-test',
+      diagnosis: { score: 78, tier: '良好', coreIssues: ['开头缺少钩子'] },
+      maskedOriginalText: `<draft>\n${originalBody}\n</draft>`,
+      isTruncated: false,
+      commentsSample: [],
+    };
+
+    const baseRewrite = {
+      fullRewrite:
+        '先说结论：我用 187 块搞定一周减脂备菜，鸡胸肉 625 克分顿配好，每天只要 23 分钟就能吃上热饭！' +
+        '这篇笔记按采购、分装、复热三步重构，帮打工人省钱省时又不踩坑，觉得实用记得点赞收藏并在评论区聊聊你的备菜预算。'.repeat(4),
+      titleMatrix: [
+        '187 块一周备菜｜打工人省钱攻略',
+        '每天 23 分钟搞定减脂餐｜625 克鸡胸肉吃法',
+        '省钱不踩坑：187 块吃饱一周',
+      ],
+      coverPrompts: [
+        '封面：暖光餐桌分装盒摆拍，大字写 187 块吃一周',
+        '封面：简洁采购清单卡片，突出 23 分钟快手备菜',
+      ],
+      changeNotes: ['开头直接亮出 187 块预算钩子', '保留 625 克配比与 23 分钟耗时'],
+    };
+
+    const passReport = verifyRewriteOutput(baseRewrite, payload, 'xhs');
+    expect(passReport.ok).toBe(true);
+    expect(passReport.unverifiedNumbers).toEqual([]);
+    expect(passReport.piiLeaks).toEqual([]);
+
+    const fakeNumReport = verifyRewriteOutput(
+      { ...baseRewrite, fullRewrite: `${baseRewrite.fullRewrite}额外省下 888 元。` },
+      payload,
+      'xhs',
+    );
+    expect(fakeNumReport.ok).toBe(false);
+    expect(fakeNumReport.unverifiedNumbers).toContain('888');
+  });
+
+  it('detects PII leaks in rewrite output while avoiding false positives on service/short numbers', () => {
+    // 误伤控制：10086、400 电话、年份、纯示例短号、[已脱敏] 均不应命中
+    expect(
+      findPiiLeaks('拨打 10086 或 400-800-8888，2026 年示例短号 12345 和 138000，隐私保留 [已脱敏]，评论 138****1234 与 al***@example.com'),
+    ).toEqual([]);
+
+    // 真实形态命中
+    expect(findPiiLeaks('联系 13800001234 或 fake.user@example.test')).toEqual([
+      '13800001234',
+      'fake.user@example.test',
+    ]);
+    expect(findPiiLeaks('证件 11010519900101123X，微信：alice_wx99，wxid_demo888')).toEqual([
+      '11010519900101123X',
+      '微信：alice_wx99',
+      'wxid_demo888',
+    ]);
+    // 含敏感参数的私密链接命中，普通公开链接不命中
+    expect(findPiiLeaks('回调地址 https://example.com/auth/callback?token=abc123XYZ')).toEqual([
+      'https://example.com/auth/callback?token=abc123XYZ',
+    ]);
+    expect(findPiiLeaks('参考公开文章 https://example.com/article/12345')).toEqual([]);
+
+    const payload = {
+      platform: 'zhihu',
+      mode: 'rewrite',
+      contentHash: 'pii-leak-test',
+      diagnosis: { score: 70, tier: '良好', coreIssues: ['缺少结论'] },
+      commentsSample: [],
+    };
+    const leakedRewrite = {
+      fullRewrite:
+        '先说结论：这篇回答已按核心问题重排结构，先给结论再分层展开论据，结尾补齐自查步骤，编辑原回答后即可发布。'.repeat(5) +
+        '如需资料请联系 13800001234 或 leak.test@example.com。',
+      titleMatrix: ['知乎回答结构化改写思路一', '知乎回答结构化改写思路二', '知乎回答结构化改写思路三'],
+      coverPrompts: ['首图：白底深蓝字标题卡片', '首图：结构对比示意图'],
+      changeNotes: ['重排开头结构先亮结论'],
+    };
+    const report = verifyRewriteOutput(leakedRewrite, payload, 'zhihu');
+    expect(report.ok).toBe(false);
+    expect(report.piiLeaks).toEqual(expect.arrayContaining(['13800001234', 'leak.test@example.com']));
+  });
+
+  it('enforces 0.6–2.0x length ratio when maskedOriginalText is present and skips it when absent', () => {
+    const orig1000 = '甲'.repeat(1000);
+    const payloadWithOrig = {
+      platform: 'zhihu',
+      mode: 'rewrite',
+      contentHash: 'ratio-test',
+      diagnosis: { score: 70, tier: '良好', coreIssues: ['结构松散'] },
+      maskedOriginalText: `<draft>\n${orig1000}\n</draft>`,
+      isTruncated: false,
+      commentsSample: [],
+    };
+    const makeRewriteOfLen = (len) => ({
+      fullRewrite: '乙'.repeat(len),
+      titleMatrix: ['备选标题一', '备选标题二', '备选标题三'],
+      coverPrompts: ['首图提示词一', '首图提示词二'],
+      changeNotes: ['优化段落结构'],
+    });
+
+    // 边界 0.6x (600) 与 2.0x (2000) 通过
+    expect(verifyRewriteOutput(makeRewriteOfLen(600), payloadWithOrig, 'zhihu').ok).toBe(true);
+    expect(verifyRewriteOutput(makeRewriteOfLen(2000), payloadWithOrig, 'zhihu').ok).toBe(true);
+
+    // 越界 599 与 2001 失败并写入 lengthIssues
+    const tooShort = verifyRewriteOutput(makeRewriteOfLen(599), payloadWithOrig, 'zhihu');
+    expect(tooShort.ok).toBe(false);
+    expect(tooShort.lengthIssues.join('')).toContain('0.6–2.0');
+
+    const tooLong = verifyRewriteOutput(makeRewriteOfLen(2001), payloadWithOrig, 'zhihu');
+    expect(tooLong.ok).toBe(false);
+    expect(tooLong.lengthIssues.join('')).toContain('0.6–2.0');
+
+    // 复盘模式无 maskedOriginalText 时跳过字数比校验（300 字满足 200–3000 绝对范围即通过）
+    const payloadNoOrig = {
+      platform: 'zhihu',
+      mode: 'rewrite',
+      contentHash: 'ratio-skip-test',
+      diagnosis: { score: null, tier: '—', coreIssues: ['首屏缺少结论'] },
+      commentsSample: [],
+    };
+    const noOrigReport = verifyRewriteOutput(makeRewriteOfLen(300), payloadNoOrig, 'zhihu');
+    expect(noOrigReport.ok).toBe(true);
+    expect(noOrigReport.lengthIssues).toEqual([]);
   });
 });
