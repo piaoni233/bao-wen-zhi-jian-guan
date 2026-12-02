@@ -3,11 +3,12 @@
 import { el, showManualCopyModal, showToast } from './dom.js';
 import { copyTextWithFallback, downloadTextFile } from '../storage/backup.js';
 import { formatUtcDate } from '../core/date.js';
+import { renderRewriteSection } from '../pay/paywall.js';
 
 /**
  * 草稿诊断报告视图（T3）
  * 展示总分/档位、各维得分、核心问题、限流词命中与置顶警告。
- * 免费诊断到此为止；改写解锁随 T4/T5 上线（此处仅作文字说明，不设付费按钮）。
+ * 免费诊断到此为止；爆款改写区（T5）接在报告末尾，未解锁时打码展示。
  */
 
 /**
@@ -27,6 +28,7 @@ function tierBadgeClass(score, max) {
  * @param {{
  *   draftReport: import('../types.js').DraftReportModel,
  *   onGoWorkspace: () => void,
+ *   rewriteSection?: Parameters<typeof renderRewriteSection>[0]|null
  * }} props
  * @returns {HTMLElement}
  */
@@ -180,14 +182,10 @@ export function renderDraftReportView(props) {
     );
   }
 
-  // 免费诊断边界说明
-  root.appendChild(
-    el('section', { className: 'card' }, [
-      el('div', { className: 'alert-box alert-info' }, [
-        '免费诊断到此为止；爆款改写解锁随 T4/T5 上线。',
-      ]),
-    ]),
-  );
+  // 爆款改写区（T5 付费墙；免费诊断不受影响）
+  if (props.rewriteSection) {
+    root.appendChild(renderRewriteSection(props.rewriteSection));
+  }
 
   return root;
 }

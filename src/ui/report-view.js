@@ -13,6 +13,7 @@ import { getEffectiveProviderModel, getProviderCorsStatusLabel } from '../ai/pro
 import { buildConsentMessage } from '../ai/prompt.js';
 import { splitTextWithUnverifiedMarks } from '../ai/verifier.js';
 import { AiClientError } from '../ai/client.js';
+import { renderRewriteSection } from '../pay/paywall.js';
 
 /**
  * 复盘报告视图（详细设计 §4.1、§5.6、§6.1、§6.3、§6.4、§7、§10）
@@ -77,7 +78,8 @@ function priorityClass(priority) {
  *     fallbackReasonCode: string | null,
  *     fallbackReasonText: string | null,
  *     fallbackNotice: string | null
- *   }>
+ *   }>,
+ *   rewriteSection?: Parameters<typeof renderRewriteSection>[0]|null
  * }} props
  * @returns {HTMLElement}
  */
@@ -1061,17 +1063,12 @@ export function renderReportView(props) {
     );
   }
 
-  if (isXhs) {
-    root.appendChild(
-      el('section', { className: 'card' }, [
-        el('h2', { className: 'section-title' }, ['AI 深度语义诊断']),
-        el('div', { className: 'alert-box alert-info' }, [
-          '小红书模式的 AI 改写将在 T4 上线；当前免费诊断为本地确定性计算，不调用服务端 AI。',
-        ]),
-      ]),
-    );
-  } else {
+  // 9. 爆款改写区（T5 付费墙；免费诊断不受影响）
+  if (!isXhs) {
     root.appendChild(aiSection);
+  }
+  if (props.rewriteSection) {
+    root.appendChild(renderRewriteSection(props.rewriteSection));
   }
   return root;
 }

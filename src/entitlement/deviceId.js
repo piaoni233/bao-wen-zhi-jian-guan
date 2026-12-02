@@ -179,8 +179,8 @@ export async function computeContentHash(platform, rawText) {
  * 获取设备身份：{ deviceId, deviceToken }。
  * Token 有缓存且未过期时直接复用；缺失或过期时调 fetchToken 换取并缓存。
  * @param {{
- *   storage?: Pick<Storage, 'getItem'|'setItem'|'removeItem'>|null,
  *   fetchToken: (deviceId: string) => Promise<{ deviceToken: string, expiresAt: string|number }>,
+ *   storage?: Pick<Storage, 'getItem'|'setItem'|'removeItem'>|null,
  *   nowFn?: () => number
  * }} params
  * @returns {Promise<{ deviceId: string, deviceToken: string }>}
@@ -273,9 +273,9 @@ export function readDisplayEntitlementCache(storage) {
 /**
  * 写入展示用权益缓存（仅展示；服务端返回后由调用方同步）。
  * @param {Pick<Storage, 'getItem'|'setItem'|'removeItem'>|null|undefined} [storage]
- * @param {{ credits?: number, unlockedHashes?: string[], redeemedTypes?: string[] }} patch
+ * @param {{ credits?: number, unlockedHashes?: string[], redeemedTypes?: string[] }} [patch]
  */
-export function writeDisplayEntitlementCache(storage, patch) {
+export function writeDisplayEntitlementCache(storage, patch = {}) {
   const store = resolveStorage(storage);
   try {
     if (typeof patch.credits === 'number') {

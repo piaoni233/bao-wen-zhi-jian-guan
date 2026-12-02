@@ -660,9 +660,11 @@ describe('UI core flows (JSDOM integration)', () => {
     expect(reportText).toContain('总点赞');
     expect(reportText).toContain('收藏点赞比');
     expect(reportText).toContain('示例数据（虚构）');
-    // 小红书模式暂无 AI 诊断按钮
+    // 小红书模式暂无 AI 诊断按钮；T5 改写区已接线（未解锁打码展示）
     expect(document.getElementById('run-live-ai-btn')).toBeNull();
-    expect(reportText).toContain('小红书模式的 AI 改写将在 T4 上线');
+    expect(reportText).toContain('爆款改写（一键重构）');
+    expect(reportText).toContain('改写内容已锁定');
+    expect(document.querySelector('#rewrite-section .rewrite-masked')).not.toBeNull();
 
     // Copy Markdown fallback modal (jsdom has no navigator.clipboard)
     const copyBtn = /** @type {HTMLButtonElement} */ (document.getElementById('copy-md-btn'));
@@ -697,7 +699,10 @@ describe('UI core flows (JSDOM integration)', () => {
     expect(reportText).toContain('94 分');
     expect(reportText).toContain('优秀');
     expect(reportText).toContain('核心问题');
-    expect(reportText).toContain('免费诊断到此为止');
+    // T5：草稿报告末尾接改写区（未解锁打码展示），不再是边界说明文案
+    expect(reportText).toContain('爆款改写（一键重构）');
+    expect(reportText).toContain('改写内容已锁定');
+    expect(document.querySelector('#rewrite-section .rewrite-masked')).not.toBeNull();
 
     // 知乎草稿：返回工作台，切回知乎，载入示例 -> 诊断 98 分（优秀）
     [...document.querySelectorAll('button')].find((b) => b.textContent === '返回工作台').click();

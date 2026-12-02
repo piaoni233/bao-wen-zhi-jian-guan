@@ -18,7 +18,7 @@ const NAV_ITEMS = [
 
 /**
  * 渲染应用整体外壳并返回内容挂载容器。
- * @param {{root:HTMLElement, activeView:ViewName, isDegraded:boolean, degradedReason:string|null, reviewCount:number, onNavigate:(view:ViewName) => void}} options
+ * @param {{root:HTMLElement, activeView:ViewName, isDegraded:boolean, degradedReason:string|null, reviewCount:number, credits?:number, onNavigate:(view:ViewName) => void, onOpenRedeem?: () => void}} options
  * @returns {HTMLElement}
  */
 export function renderAppShell(options) {
@@ -46,6 +46,22 @@ export function renderAppShell(options) {
     );
   });
 
+  const credits = options.credits ?? 0;
+  const creditsBadge =
+    credits > 0
+      ? el(
+          'button',
+          {
+            type: 'button',
+            className: 'credits-badge',
+            id: 'credits-badge',
+            title: '改写余量（点击打开兑换码弹窗）',
+            onClick: () => options.onOpenRedeem?.(),
+          },
+          [`余量 ${credits} 次`],
+        )
+      : null;
+
   const header = el('header', { className: 'app-header' }, [
     el('div', { className: 'app-header-inner' }, [
       el('div', { className: 'brand' }, [
@@ -56,6 +72,7 @@ export function renderAppShell(options) {
         ]),
       ]),
       el('nav', { className: 'app-nav', 'aria-label': '主导航' }, navButtons),
+      creditsBadge,
     ]),
   ]);
 

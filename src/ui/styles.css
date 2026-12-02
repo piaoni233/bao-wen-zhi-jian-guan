@@ -1342,3 +1342,123 @@ body {
   border-color: rgba(0, 102, 255, 0.25);
   font-weight: 600;
 }
+
+/* T5 付费墙与改写区 */
+.rewrite-section {
+  scroll-margin-top: 12px;
+}
+
+.rewrite-masked {
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  padding: 16px;
+  background: var(--surface-muted);
+}
+
+.masked-lock-line {
+  font-weight: 600;
+  margin-bottom: 12px;
+}
+
+.masked-bar {
+  height: 12px;
+  border-radius: 6px;
+  background: var(--border);
+  margin: 8px 0;
+}
+
+.masked-bar-w90 { width: 90%; }
+.masked-bar-w75 { width: 75%; }
+.masked-bar-w85 { width: 85%; }
+.masked-bar-w60 { width: 60%; }
+.masked-bar-w80 { width: 80%; }
+
+.rewrite-full-text {
+  white-space: pre-wrap;
+  line-height: 1.75;
+}
+
+.paywall-sku-list {
+  display: grid;
+  gap: 10px;
+  margin: 12px 0;
+}
+
+.paywall-sku {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  grid-template-areas: "name price" "desc price";
+  align-items: center;
+  gap: 2px 12px;
+  text-align: left;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  cursor: pointer;
+  color: var(--text);
+}
+
+.paywall-sku.is-selected {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 1px var(--primary);
+  background: var(--primary-soft);
+}
+
+.paywall-sku-name {
+  grid-area: name;
+  font-weight: 700;
+}
+
+.paywall-sku-desc {
+  grid-area: desc;
+  color: var(--muted);
+  font-size: 0.9em;
+}
+
+.paywall-sku-price {
+  grid-area: price;
+  font-weight: 700;
+  font-size: 1.1em;
+  color: var(--primary);
+}
+
+.paywall-pay-hint {
+  font-size: 1.1em;
+  font-weight: 700;
+  margin: 8px 0;
+}
+
+.paywall-order-no,
+.paywall-amount {
+  color: var(--muted);
+  font-size: 0.95em;
+  margin: 4px 0;
+}
+
+.modal-card.paywall-modal {
+  max-width: 520px;
+}
+
+.redeem-status {
+  margin-top: 10px;
+}
+
+.credits-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-size: 0.85em;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.credits-badge:hover {
+  border-color: var(--primary);
+}

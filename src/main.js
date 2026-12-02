@@ -35,6 +35,17 @@ import {
   requestLiveAiDiagnosis,
   testProviderConnectivity,
 } from './ai/client.js';
+import { resolveBackendClient, BackendError } from './api/backendClient.js';
+import {
+  computeContentHash,
+  getDeviceIdentity,
+  readDisplayEntitlementCache,
+  writeDisplayEntitlementCache,
+} from './entitlement/deviceId.js';
+import { buildSanitizedRewritePayload } from './ai/prompt.js';
+import { verifyRewriteOutput } from './ai/verifier.js';
+import { renderPaywallModal } from './pay/paywall.js';
+import { renderRedeemModal } from './entitlement/redeemUi.js';
 import { renderAppShell } from './ui/app-shell.js';
 import { renderWorkspaceView } from './ui/workspace-view.js';
 import { renderReportView } from './ui/report-view.js';
@@ -75,6 +86,14 @@ export async function bootstrapApp(root, deps = {}) {
    *   currentXhsMetrics: import('./types.js').XhsBatchMetrics|null,
    *   currentXhsDiagnosis: import('./types.js').XhsDiagnosisResult|null,
    *   currentDraftReport: import('./types.js').DraftReportModel|null,
+   *   currentDraftInput: {title: string, coverText: string, body: string}|null,
+   *   currentDraftResult: import('./types.js').DraftCheckResult|null,
+   *   currentContentHash: string|null,
+   *   currentRewrite: {fullRewrite: string, titleMatrix: string[], coverPrompts: string[], changeNotes: string[], verification?: any, remainingCredits?: number|null}|null,
+   *   rewriteBusy: boolean,
+   *   backendClient: ReturnType<typeof resolveBackendClient>|null,
+   *   deviceIdentity: {deviceId: string, deviceToken: string}|null,
+   *   entitlement: {credits: number, currentUnlocked: boolean, unlockedHashes: string[], redeemedTypes: string[]},
    *   reviews: import('./types.js').ReviewRecord[],
    *   trackedAnswers: import('./types.js').AnswerIndexRecord[],
    *   baseline: import('./types.js').HistoryBaseline
@@ -97,6 +116,14 @@ export async function bootstrapApp(root, deps = {}) {
     currentXhsMetrics: null,
     currentXhsDiagnosis: null,
     currentDraftReport: null,
+    currentDraftInput: null,
+    currentDraftResult: null,
+    currentContentHash: null,
+    currentRewrite: null,
+    rewriteBusy: false,
+    backendClient: null,
+    deviceIdentity: null,
+    entitlement: { credits: 0, currentUnlocked: false, unlockedHashes: [], redeemedTypes: [] },
     reviews: [],
     trackedAnswers: [],
     baseline: {
@@ -124,6 +151,170 @@ export async function bootstrapApp(root, deps = {}) {
     state.reviews = await reviewStore.listReviews();
     state.trackedAnswers = await reviewStore.listTrackedAnswers();
     state.baseline = await reviewStore.getHistoryBaseline();
+  }
+
+  // ---- T5 付费墙与改写（详细设计 04 §3.2、§4、05 §6）----
+
+  /** 刷新当前篇权益快照（失败时回退到本地展示缓存，不阻断）。 */
+  async function refreshEntitlement() {
+    if (!state.backendClient) return;
+    try {
+      const ent = await state.backendClient.getEntitlements(
+        state.currentContentHash || undefined,
+      );
+      state.entitlement = {
+        credits: ent.credits ?? 0,
+        currentUnlocked: Boolean(ent.currentUnlocked),
+        unlockedHashes: Array.isArray(ent.unlockedHashes) ? ent.unlockedHashes : [],
+        redeemedTypes: Array.isArray(ent.redeemedTypes) ? ent.redeemedTypes : [],
+      };
+      writeDisplayEntitlementCache(null, {
+        credits: state.entitlement.credits,
+        unlockedHashes: state.entitlement.unlockedHashes,
+        redeemedTypes: state.entitlement.redeemedTypes,
+      });
+    } catch {
+      const cached = readDisplayEntitlementCache(null);
+      state.entitlement = {
+        ...cached,
+        currentUnlocked: cached.unlockedHashes.includes(state.currentContentHash || ''),
+      };
+    }
+  }
+
+  /** 打开兑换码弹窗。 */
+  function openRedeem(initialCode = '') {
+    if (!state.backendClient) {
+      showToast('后端客户端未初始化，请刷新页面后重试', 'error');
+      return;
+    }
+    renderRedeemModal({
+      initialCode,
+      onRedeem: (code) => state.backendClient.redeemCode(code),
+      onSuccess: async () => {
+        await refreshEntitlement();
+        render();
+      },
+    });
+  }
+
+  /** 打开付费墙弹窗（通用状态机；支付渠道细节由后端 T8 按 AI按量付费 402 流程接）。 */
+  function openPaywall() {
+    if (!state.backendClient) {
+      showToast('后端客户端未初始化，请刷新页面后重试', 'error');
+      return;
+    }
+    const client = state.backendClient;
+    renderPaywallModal({
+      onCreateOrder: (skuId) =>
+        client.createOrder({
+          skuId,
+          contentHash: skuId === 'SINGLE_290' ? state.currentContentHash : null,
+          clientRequestId:
+            typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.randomUUID === 'function'
+              ? globalThis.crypto.randomUUID()
+              : `req-${Date.now()}`,
+        }),
+      onPollOrder: (orderNo, opts) => client.getOrder(orderNo, opts),
+      onPaid: async (order) => {
+        await refreshEntitlement();
+        render();
+        if (order.skuId === 'SINGLE_290') {
+          await handleRequestRewrite();
+        } else {
+          showToast('兑换码已发放，可点击“一键兑换”或在改写区使用兑换码', 'success', 5000);
+        }
+      },
+      onRedeemIssuedCode: (code) => openRedeem(code),
+      onSimulatePaid:
+        client.mode === 'mock' ? (orderNo) => client.simulatePaid(orderNo) : undefined,
+    });
+  }
+
+  /** 拼装改写区 props（报告页 / 草稿报告页共用）。 */
+  function buildRewriteSectionProps() {
+    return {
+      platform: state.currentDraftReport ? state.currentDraftReport.platform : state.platform,
+      contentHash: state.currentContentHash || '',
+      entitlement: state.entitlement,
+      rewrite: state.currentRewrite,
+      busy: state.rewriteBusy,
+      onUnlock: () => openPaywall(),
+      onRedeem: () => openRedeem(),
+      onRequestRewrite: () => {
+        void handleRequestRewrite();
+      },
+    };
+  }
+
+  /** 请求付费改写：先查权益，无权益时打开付费墙；成功后客户端再核验一次（服务端为准）。 */
+  async function handleRequestRewrite() {
+    if (state.rewriteBusy) return;
+    if (!state.backendClient) {
+      showToast('后端客户端未初始化，请刷新页面后重试', 'error');
+      return;
+    }
+    if (!state.currentContentHash) {
+      showToast('请先生成报告', 'warning');
+      return;
+    }
+    const platform = state.currentDraftReport
+      ? state.currentDraftReport.platform
+      : state.platform;
+    let payload;
+    try {
+      if (state.currentDraftReport && state.currentDraftInput && state.currentDraftResult) {
+        payload = buildSanitizedRewritePayload({
+          platform,
+          contentHash: state.currentContentHash,
+          draft: state.currentDraftResult,
+        });
+      } else if (state.currentMetrics && state.currentDiagnosis) {
+        payload = buildSanitizedRewritePayload({
+          platform,
+          contentHash: state.currentContentHash,
+          review: { metrics: state.currentMetrics, diagnosis: state.currentDiagnosis },
+        });
+      } else if (state.currentXhsMetrics && state.currentXhsDiagnosis) {
+        payload = buildSanitizedRewritePayload({
+          platform,
+          contentHash: state.currentContentHash,
+          review: { metrics: state.currentXhsMetrics, diagnosis: state.currentXhsDiagnosis },
+        });
+      } else {
+        showToast('当前报告缺少改写所需数据，请重新生成', 'warning');
+        return;
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : '拼装改写请求失败，请重新生成报告',
+        'error',
+        4500,
+      );
+      return;
+    }
+    state.rewriteBusy = true;
+    render();
+    try {
+      const result = await state.backendClient.requestRewrite({
+        platform,
+        contentHash: state.currentContentHash,
+        sanitizedPayload: payload,
+      });
+      const verification = verifyRewriteOutput(result, payload, platform);
+      state.currentRewrite = { ...result, verification };
+      await refreshEntitlement();
+      showToast('改写已生成并通过数字核验', 'success');
+    } catch (err) {
+      if (err instanceof BackendError && err.code === 'ENTITLEMENT_REQUIRED') {
+        openPaywall();
+        return;
+      }
+      showToast(err instanceof Error ? err.message : '改写失败，请稍后重试', 'error', 4500);
+    } finally {
+      state.rewriteBusy = false;
+      render();
+    }
   }
 
   /** @param {ViewName} view */
@@ -249,6 +440,12 @@ export async function bootstrapApp(root, deps = {}) {
     state.currentXhsMetrics = null;
     state.currentXhsDiagnosis = null;
     state.currentDraftReport = null;
+    state.currentDraftInput = null;
+    state.currentDraftResult = null;
+    state.currentContentHash = await computeContentHash(state.platform, state.rawText);
+    state.currentRewrite = null;
+    state.rewriteBusy = false;
+    await refreshEntitlement();
     try {
       await refreshStorageCache();
     } catch {
@@ -270,11 +467,20 @@ export async function bootstrapApp(root, deps = {}) {
       state.platform === 'xhs' ? checkXhsDraft(draft) : checkZhihuDraft(draft);
     const nowMs = localDateToWallUtcMs(new Date());
     state.currentDraftReport = buildDraftReportModel(result, nowMs);
+    state.currentDraftInput = { title: draft.title, coverText: draft.coverText, body: draft.body };
+    state.currentDraftResult = result;
     state.currentReview = null;
     state.currentMetrics = null;
     state.currentDiagnosis = null;
     state.currentXhsMetrics = null;
     state.currentXhsDiagnosis = null;
+    state.currentContentHash = await computeContentHash(
+      state.platform,
+      `${draft.title}\n${draft.body}`,
+    );
+    state.currentRewrite = null;
+    state.rewriteBusy = false;
+    await refreshEntitlement();
     navigate('report');
     showToast(`草稿诊断完成：${result.totalScore} 分（${result.tier}）`, 'success');
   }
@@ -333,6 +539,12 @@ export async function bootstrapApp(root, deps = {}) {
     state.currentXhsMetrics = metrics;
     state.currentXhsDiagnosis = diagnosis;
     state.currentDraftReport = null;
+    state.currentDraftInput = null;
+    state.currentDraftResult = null;
+    state.currentContentHash = await computeContentHash(state.platform, state.rawText);
+    state.currentRewrite = null;
+    state.rewriteBusy = false;
+    await refreshEntitlement();
     try {
       await refreshStorageCache();
     } catch {
@@ -351,7 +563,9 @@ export async function bootstrapApp(root, deps = {}) {
       isDegraded: reviewStore.isDegraded,
       degradedReason: reviewStore.degradedReason,
       reviewCount: state.reviews.length,
+      credits: state.entitlement.credits,
       onNavigate: (view) => navigate(view),
+      onOpenRedeem: () => openRedeem(),
     });
 
     if (state.activeView === 'workspace') {
@@ -398,6 +612,7 @@ export async function bootstrapApp(root, deps = {}) {
           renderDraftReportView({
             draftReport: state.currentDraftReport,
             onGoWorkspace: () => navigate('workspace'),
+            rewriteSection: buildRewriteSectionProps(),
           }),
         );
         return;
@@ -415,6 +630,7 @@ export async function bootstrapApp(root, deps = {}) {
           canRunLiveAi,
           onGoWorkspace: () => navigate('workspace'),
           onGoSettings: () => navigate('settings'),
+          rewriteSection: buildRewriteSectionProps(),
           onRegisterAiAbort: (controller) => {
             activeAiController = controller;
           },
@@ -498,9 +714,11 @@ export async function bootstrapApp(root, deps = {}) {
           reviews: state.reviews,
           trackedAnswers: state.trackedAnswers,
           baseline: state.baseline,
-          onOpenReview: (rev) => {
+          onOpenReview: async (rev) => {
             state.currentReview = rev;
             state.currentDraftReport = null;
+            state.currentDraftInput = null;
+            state.currentDraftResult = null;
             if (rev.reportModel?.meta?.platform === 'xhs') {
               state.currentMetrics = null;
               state.currentDiagnosis = null;
@@ -518,6 +736,13 @@ export async function bootstrapApp(root, deps = {}) {
               });
               state.currentDiagnosis = diagnoseBatch(state.currentMetrics, null, rev.settingsSnapshot);
             }
+            state.currentContentHash = await computeContentHash(
+              rev.reportModel?.meta?.platform === 'xhs' ? 'xhs' : 'zhihu',
+              rev.rawInputText || '',
+            );
+            state.currentRewrite = null;
+            state.rewriteBusy = false;
+            await refreshEntitlement();
             navigate('report');
           },
           onDeleteReview: async (id) => {
@@ -529,6 +754,9 @@ export async function bootstrapApp(root, deps = {}) {
               state.currentXhsMetrics = null;
               state.currentXhsDiagnosis = null;
               state.currentDraftReport = null;
+              state.currentContentHash = null;
+              state.currentRewrite = null;
+              state.rewriteBusy = false;
             }
             await refreshStorageCache();
             render();
@@ -644,6 +872,19 @@ export async function bootstrapApp(root, deps = {}) {
       state.activeView = h;
     }
   }
+
+  // T5/T6：后端客户端与设备身份初始化（失败不阻断应用启动；改写/付费时再提示）
+  let backendClient;
+  const getIdentity = () =>
+    getDeviceIdentity({ fetchToken: (deviceId) => backendClient.fetchDeviceToken(deviceId) });
+  backendClient = resolveBackendClient({ getDeviceIdentity: getIdentity });
+  state.backendClient = backendClient;
+  try {
+    state.deviceIdentity = await getIdentity();
+  } catch {
+    state.deviceIdentity = null;
+  }
+  await refreshEntitlement();
 
   await refreshStorageCache();
   render();
