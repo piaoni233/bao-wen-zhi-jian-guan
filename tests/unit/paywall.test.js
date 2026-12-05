@@ -25,7 +25,7 @@ import { verifyRewriteOutput } from '../../src/ai/verifier.js';
 import {
   generateCode as kitGenerateCode,
   validateCode as kitValidateCode,
-} from '../../../../redeem-code-kit/src/index.js';
+} from '../../vendor/redeem-code-kit/src/index.js';
 
 const BW_FORMAT = { prefix: 'BW', segments: 2, segmentLength: 4, separator: '-', checkDigit: true };
 const SETTINGS = { ageThresholdDays: 7, smallSampleThreshold: 200, maskMentionHandles: true, aiProviderId: 'deepseek', aiModel: 'deepseek-chat', rememberApiKey: false };
