@@ -62,6 +62,9 @@ export function repairMangledPem(v, kind) {
 /**
  * env 文件里 PEM 推荐存裸 base64 单行（systemd 会吃掉 \n 转义，见 repairMangledPem）。
  * 此处兼容：真实换行 PEM、\n 转义 PEM、裸 base64、systemd 损坏形态。
+ * 裸 base64 的私钥可能是 PKCS#1（openssl genrsa 默认格式）或 PKCS#8（openssl genpkey），
+ * 两者 DER 无法从标签区分：先按 PKCS#8（"PRIVATE KEY"）解析，失败则按 PKCS#1
+ * （"RSA PRIVATE KEY"）重试；公钥只有一种格式，不重试。
  * @param {string} value
  * @param {'private'|'public'} kind
  * @returns {string} 归一化后的 PEM，空字符串表示未配置
@@ -78,7 +81,27 @@ export function normalizePem(value, kind) {
   const label = kind === 'private' ? 'PRIVATE KEY' : 'PUBLIC KEY';
   const body = v.replace(/\s+/g, '');
   const wrapped = body.match(/.{1,64}/g)?.join('\n') ?? body;
-  return `-----BEGIN ${label}-----\n${wrapped}\n-----END ${label}-----`;
+  const pem = `-----BEGIN ${label}-----\n${wrapped}\n-----END ${label}-----`;
+  // 校验可解析：PKCS#1 私钥用 "PRIVATE KEY" 标签包起来会在签名时报
+  // ERR_OSSL_UNSUPPORTED（2026-12-06 T10 实测），启动时就地发现并改用 PKCS#1 标签。
+  try {
+    if (kind === 'private') createPrivateKey({ key: pem, format: 'pem' });
+    else createPublicKey({ key: pem, format: 'pem' });
+    return pem;
+  } catch {
+    if (kind !== 'private') {
+      throw new Error(`invalid ${kind} key: bare base64 value does not parse as a PEM key`);
+    }
+    const pem1 = `-----BEGIN RSA PRIVATE KEY-----\n${wrapped}\n-----END RSA PRIVATE KEY-----`;
+    try {
+      createPrivateKey({ key: pem1, format: 'pem' });
+      return pem1;
+    } catch {
+      throw new Error(
+        `invalid ${kind} key: bare base64 value parses as neither PKCS#8 nor PKCS#1; check the stored key`,
+      );
+    }
+  }
 }
 
 /** 支付宝时间戳 yyyy-MM-dd HH:mm:ss（东八区）。 */
