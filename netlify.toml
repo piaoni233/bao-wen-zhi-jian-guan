@@ -5,3 +5,4 @@
 
 [build.environment]
   NODE_VERSION = "22"
+  VITE_BAOWEN_API_BASE_URL = "https://16-179-104-147.sslip.io"

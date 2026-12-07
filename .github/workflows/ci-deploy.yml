@@ -42,6 +42,8 @@ jobs:
         run: npm run test:coverage
 
       - name: Build static bundle
+        env:
+          VITE_BAOWEN_API_BASE_URL: https://16-179-104-147.sslip.io
         run: npm run build
 
       - name: Upload Pages artifact

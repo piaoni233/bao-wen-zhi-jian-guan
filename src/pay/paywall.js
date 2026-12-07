@@ -259,7 +259,7 @@ export function renderPaywallModal(params) {
     currentOrder = null;
     body.replaceChildren(
       el('p', { className: 'muted-text' }, [
-        '单次解锁绑定当前篇；次卡购买后发放兑换码，可在任意篇兑换使用。金额以服务端为准。',
+        '单次解锁绑定当前篇；次卡购买后发放兑换码，可在任意篇兑换使用。金额以服务端为准。解锁后将把脱敏后的原文发送给 AI 服务生成改写。',
       ]),
       el(
         'div',

@@ -82,7 +82,9 @@ export function resolveApiBaseUrl() {
     // 忽略
   }
   try {
-    const envBase = /** @type {any} */ (import.meta).env?.VITE_BAOWEN_API_BASE_URL;
+    // 注意：必须写成 import.meta.env.VITE_... 直访形式，Vite 构建时才能静态内联；
+    // 写成 import.meta.env?.VITE_...（可选链）时 Vite 6 不替换，线上仍读不到地址而回落 Mock。
+    const envBase = /** @type {any} */ (import.meta).env.VITE_BAOWEN_API_BASE_URL;
     if (typeof envBase === 'string' && envBase.trim()) return envBase.trim().replace(/\/+$/, '');
   } catch {
     // 忽略
