@@ -62,7 +62,7 @@ trap - EXIT
 # 保留最近 $KEEP 份，删除更旧的
 # shellcheck disable=SC2012
 ls -1t "$BACKUP_DIR"/data-*.db 2>/dev/null | tail -n "+$((KEEP + 1))" | while IFS= read -r old; do
-  rm -f "$old"
+  rm -f "$old" "$old-shm" "$old-wal"
   log "删除过期备份: $old"
 done
 
