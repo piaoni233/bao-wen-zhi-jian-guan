@@ -876,8 +876,8 @@ export async function bootstrapApp(root, deps = {}) {
 
   // T5/T6：后端客户端与设备身份初始化（失败不阻断应用启动；改写/付费时再提示）
   let backendClient;
-  const getIdentity = () =>
-    getDeviceIdentity({ fetchToken: (deviceId) => backendClient.fetchDeviceToken(deviceId) });
+  const getIdentity = (opts = {}) =>
+    getDeviceIdentity({ fetchToken: (deviceId) => backendClient.fetchDeviceToken(deviceId), ...opts });
   backendClient = resolveBackendClient({ getDeviceIdentity: getIdentity });
   state.backendClient = backendClient;
   try {

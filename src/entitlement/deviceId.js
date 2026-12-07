@@ -132,6 +132,32 @@ export function isTokenExpired(expiresAtMs, nowMs = Date.now()) {
 }
 
 /**
+ * 校验缓存 Token 的形状与绑定（复用前最后一道关；前端无法验 HMAC 签名，
+ * 但能排除「格式上就不可能通过后端 verifyDeviceToken」的坏 Token）。
+ *
+ * 后端 Token 格式（server/src/pay/deviceAuth.js）：
+ * `<deviceId>.<expiresAtMs>.<base64url(HMAC-SHA256(deviceId.expiresAtMs))>`。
+ * 以下任一不符即不可用，必须重新换取：
+ * - 不是 3 段点号分隔（Mock 客户端发的 `mock-token-xxxxxxxx` 只有 1 段，
+ *   B1 切生产后端前已缓存在浏览器里，凭时间戳复用会 401 到过期）；
+ * - 第 1 段不是当前 deviceId（deviceId 重生成后旧 Token 仍在缓存里时）；
+ * - 第 2 段不是纯数字过期时间戳；第 3 段不是 base64url 签名。
+ * @param {string} token
+ * @param {string} deviceId
+ * @returns {boolean}
+ */
+export function isUsableDeviceToken(token, deviceId) {
+  if (typeof token !== 'string') return false;
+  const parts = token.trim().split('.');
+  if (parts.length !== 3) return false;
+  const [tokenDeviceId, expStr, sig] = parts;
+  if (tokenDeviceId !== deviceId) return false;
+  if (!/^\d+$/.test(expStr)) return false;
+  if (!/^[A-Za-z0-9_-]+$/.test(sig)) return false;
+  return true;
+}
+
+/**
  * FNV-1a 64 位哈希回退（仅在 crypto.subtle 不可用时用于内容去重键，不作安全用途）。
  * @param {string} text
  * @returns {string}
@@ -177,33 +203,46 @@ export async function computeContentHash(platform, rawText) {
 
 /**
  * 获取设备身份：{ deviceId, deviceToken }。
- * Token 有缓存且未过期时直接复用；缺失或过期时调 fetchToken 换取并缓存。
+ * Token 有缓存且未过期时直接复用；缺失、过期或形状/绑定不可用时调 fetchToken 换取并缓存。
+ * forceRefresh=true 时先清除缓存 Token 再换取（后端 401 后的恢复路径；换取失败不留脏缓存）。
  * @param {{
  *   fetchToken: (deviceId: string) => Promise<{ deviceToken: string, expiresAt: string|number }>,
  *   storage?: Pick<Storage, 'getItem'|'setItem'|'removeItem'>|null,
- *   nowFn?: () => number
+ *   nowFn?: () => number,
+ *   forceRefresh?: boolean
  * }} params
  * @returns {Promise<{ deviceId: string, deviceToken: string }>}
  */
-export async function getDeviceIdentity({ storage, fetchToken, nowFn = () => Date.now() }) {
+export async function getDeviceIdentity({ storage, fetchToken, nowFn = () => Date.now(), forceRefresh = false }) {
   const store = resolveStorage(storage);
   const deviceId = getOrCreateDeviceId(store);
 
-  let cachedToken = null;
-  let cachedExpires = null;
-  try {
-    cachedToken = store.getItem(STORAGE_KEYS.deviceToken);
-    cachedExpires = store.getItem(STORAGE_KEYS.deviceTokenExpiresAt);
-  } catch {
-    cachedToken = null;
-    cachedExpires = null;
-  }
-  if (
-    typeof cachedToken === 'string' &&
-    cachedToken.trim() &&
-    !isTokenExpired(cachedExpires, nowFn())
-  ) {
-    return { deviceId, deviceToken: cachedToken.trim() };
+  if (forceRefresh) {
+    // 先清坏缓存：换取失败时不留旧 Token，避免下次请求继续拿它 401。
+    try {
+      store.removeItem(STORAGE_KEYS.deviceToken);
+      store.removeItem(STORAGE_KEYS.deviceTokenExpiresAt);
+    } catch {
+      // 忽略
+    }
+  } else {
+    let cachedToken = null;
+    let cachedExpires = null;
+    try {
+      cachedToken = store.getItem(STORAGE_KEYS.deviceToken);
+      cachedExpires = store.getItem(STORAGE_KEYS.deviceTokenExpiresAt);
+    } catch {
+      cachedToken = null;
+      cachedExpires = null;
+    }
+    if (
+      typeof cachedToken === 'string' &&
+      cachedToken.trim() &&
+      !isTokenExpired(cachedExpires, nowFn()) &&
+      isUsableDeviceToken(cachedToken.trim(), deviceId)
+    ) {
+      return { deviceId, deviceToken: cachedToken.trim() };
+    }
   }
 
   const { deviceToken, expiresAt } = await fetchToken(deviceId);

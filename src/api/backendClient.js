@@ -41,6 +41,7 @@ export const BACKEND_ERROR_MESSAGES = Object.freeze({
   INVALID_SKU: '商品不存在，请刷新页面后重试。',
   MISSING_HASH: '缺少当前篇标识，请重新生成报告后重试。',
   INVALID_DEVICE: '设备身份无效，请刷新页面后重试。',
+  DEVICE_UNAUTHORIZED: '设备凭证无效，请刷新页面后重试。',
   DEVICE_MISMATCH: '该订单不属于当前设备，请确认后重试。',
   ORDER_NOT_FOUND: '订单不存在或已过期，请重新下单。',
   ALIPAY_UNAVAILABLE: '支付服务暂时不可用，请稍后重试。',
@@ -119,7 +120,7 @@ async function fetchWithTimeout(url, init, fetchFn) {
  * 创建真实后端客户端（T7 部署后使用；T5 先用 Mock 联调 UI）。
  * @param {{
  *   baseUrl: string,
- *   getDeviceIdentity: () => Promise<{ deviceId: string, deviceToken: string }>,
+ *   getDeviceIdentity: (opts?: { forceRefresh?: boolean }) => Promise<{ deviceId: string, deviceToken: string }>,
  *   fetchImpl?: typeof fetch
  * }} params
  */
@@ -134,36 +135,58 @@ export function createBackendClient({ baseUrl, getDeviceIdentity, fetchImpl }) {
    * @returns {Promise<any>}
    */
   async function request(path, options = {}) {
+    // 单次发送：拼装身份头 → fetch → 解析；HTTP 错误按响应体 code 映射。
+    const send = async (identity) => {
+      const headers = { 'Content-Type': 'application/json' };
+      if (identity) {
+        headers['X-Device-Id'] = identity.deviceId;
+        headers['X-Device-Token'] = identity.deviceToken;
+      }
+      const resp = await fetchWithTimeout(
+        `${base}${path}`,
+        {
+          method: options.method || 'GET',
+          headers,
+          body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+          timeoutMs: options.timeoutMs,
+        },
+        fetchFn,
+      );
+      let data = null;
+      try {
+        data = await resp.json();
+      } catch {
+        data = null;
+      }
+      if (!resp.ok) {
+        const code =
+          data && typeof data.code === 'string' && BACKEND_ERROR_MESSAGES[data.code]
+            ? data.code
+            : 'UNKNOWN_ERROR';
+        throw new BackendError(code, (data && data.message) || `HTTP ${resp.status}`, resp.status);
+      }
+      return data;
+    };
+
     const identity = options.skipAuth ? null : await getDeviceIdentity();
-    const headers = { 'Content-Type': 'application/json' };
-    if (identity) {
-      headers['X-Device-Id'] = identity.deviceId;
-      headers['X-Device-Token'] = identity.deviceToken;
-    }
-    const resp = await fetchWithTimeout(
-      `${base}${path}`,
-      {
-        method: options.method || 'GET',
-        headers,
-        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-        timeoutMs: options.timeoutMs,
-      },
-      fetchFn,
-    );
-    let data = null;
     try {
-      data = await resp.json();
-    } catch {
-      data = null;
+      return await send(identity);
+    } catch (err) {
+      // 401 恢复：缓存 Token 可能时间未过期但签名已失效（Mock 时代残留的
+      // mock-token、HMAC 密钥轮换后的旧 Token、deviceId 重生成后的旧 Token），
+      // 前端只凭时间戳复用会一直 401。此时强制重取一次 Token 并仅重试一次；
+      // 重试仍 401 则按原逻辑抛错（code 已进映射表，不再吞成 UNKNOWN_ERROR）。
+      // skipAuth 请求（换 Token 本身）无身份可刷新，不重试。
+      if (
+        !options.skipAuth &&
+        err instanceof BackendError &&
+        err.status === 401
+      ) {
+        const freshIdentity = await getDeviceIdentity({ forceRefresh: true });
+        return send(freshIdentity);
+      }
+      throw err;
     }
-    if (!resp.ok) {
-      const code =
-        data && typeof data.code === 'string' && BACKEND_ERROR_MESSAGES[data.code]
-          ? data.code
-          : 'UNKNOWN_ERROR';
-      throw new BackendError(code, (data && data.message) || `HTTP ${resp.status}`, resp.status);
-    }
-    return data;
   }
 
   return {
@@ -474,7 +497,7 @@ export function createMockBackendClient({ deviceId = 'mock-device-id' } = {}) {
 /**
  * 按配置解析后端客户端：配了地址走真实后端，否则走 Mock（本地 UI 联调）。
  * @param {{
- *   getDeviceIdentity: () => Promise<{ deviceId: string, deviceToken: string }>,
+ *   getDeviceIdentity: (opts?: { forceRefresh?: boolean }) => Promise<{ deviceId: string, deviceToken: string }>,
  *   fetchImpl?: typeof fetch
  * }} params
  */
