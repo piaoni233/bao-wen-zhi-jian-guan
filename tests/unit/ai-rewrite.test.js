@@ -96,7 +96,7 @@ describe('T4 rewrite prompt + verifier + proxy client', () => {
     expect(AI_REWRITE_SYSTEM_PROMPT_XHS).toContain('[已脱敏]');
     expect(AI_REWRITE_SYSTEM_PROMPT_XHS).not.toContain('你没有收到原文全文');
     expect(REWRITE_MODEL_CONFIG.temperature).toBe(0.7);
-    expect(REWRITE_MODEL_CONFIG.maxTokens).toBe(2500);
+    expect(REWRITE_MODEL_CONFIG.maxTokens).toBe(8000);
     expect(REWRITE_MODEL_CONFIG.maxInputChars).toBe(4500);
   });
 

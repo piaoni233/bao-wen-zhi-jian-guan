@@ -24,6 +24,7 @@ import { authenticateDevice, issueDeviceToken, isValidDeviceId } from './pay/dev
 import { redeemCode } from './pay/codeService.js';
 import { getEntitlementSnapshot } from './entitlement/service.js';
 import { handleRewrite } from './ai/rewriteHandler.js';
+import { handleAgentRewrite } from './ai/agentRewrite.js';
 
 const VERSION = '0.3.0-t9';
 const MAX_BODY_BYTES = 64 * 1024;
@@ -144,6 +145,31 @@ const NOT_CONFIGURED = Object.freeze({
   retryable: false,
 });
 
+/**
+ * Agent 协议 402 响应：HTTP 402 + amtPaymentLink 响应头（官方协议信号），
+ * body 用 JSON 说明需要支付（orderNo / skuId / 金额 / amtPrePayId / 过期时间）。
+ * @param {import('node:http').ServerResponse} res
+ * @param {{ orderNo: string, skuId: string, amountFen: number, amtPrePayId: string, expireAt: number }} result
+ */
+function sendAgent402(res, result) {
+  const payload = JSON.stringify({
+    code: 'PAYMENT_REQUIRED',
+    message: '本次改写需要支付，请完成支付宝支付后携带 Payment-Proof 重试，无需重复下单',
+    retryable: true,
+    orderNo: result.orderNo,
+    skuId: result.skuId,
+    amountFen: result.amountFen,
+    amtPrePayId: result.amtPrePayId,
+    expireAt: result.expireAt,
+  });
+  res.writeHead(402, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(payload),
+    amtPaymentLink: result.amtPrePayId,
+  });
+  res.end(payload);
+}
+
 const server = createServer(async (req, res) => {
   try {
     applyCors(req, res);
@@ -249,17 +275,63 @@ const server = createServer(async (req, res) => {
       return;
     }
 
-    // POST /api/ai/rewrite：付费改写代理
+    // POST /api/ai/rewrite：付费改写代理。
+    // 分流（Path A，Agent 侧 402 协议）：
+    // - 带 X-Device-Token → 浏览器流程（不变：HMAC 鉴权 + handleRewrite）。
+    // - 不带 X-Device-Token → Agent 协议（agentRewrite.js）：首调无权益返回
+    //   HTTP 402 + amtPaymentLink 响应头；带 Payment-Proof 的重试走 verify 核销后
+    //   异步改写：后台生成中返回 HTTP 202 + PROCESSING（dsh/CLI 约 20 秒后用同一
+    //   凭证重试同一单），完成后重试返回 200 改写结果。
+    //   注意：只按“是否带 Token”分流，不按 UA/Origin 判断，避免误伤。
     if (method === 'POST' && path === '/api/ai/rewrite') {
-      const deviceId = authenticateDevice(req, hmacSecret);
       const body = await readJsonBody(req);
-      const result = await handleRewrite(db, {
-        deviceId,
+      if (typeof req.headers['x-device-token'] === 'string') {
+        const deviceId = authenticateDevice(req, hmacSecret);
+        const result = await handleRewrite(db, {
+          deviceId,
+          platform: body.platform,
+          contentHash: body.contentHash,
+          sanitizedPayload: body.sanitizedPayload,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+      const paymentProof =
+        typeof req.headers['payment-proof'] === 'string'
+          ? req.headers['payment-proof']
+          : typeof body.paymentProof === 'string'
+            ? body.paymentProof
+            : null;
+      const rawDeviceId = req.headers['x-device-id'] ?? body.deviceId ?? null;
+      if (!isValidDeviceId(rawDeviceId)) {
+        throw new HttpError(400, 'INVALID_DEVICE', '设备标识无效', false);
+      }
+      const result = await handleAgentRewrite(db, gateway, {
+        deviceId: rawDeviceId.trim(),
+        paymentProof,
+        tradeNo: body.tradeNo ?? null,
+        clientSession: body.clientSession ?? null,
+        orderNo: body.orderNo ?? null,
         platform: body.platform,
         contentHash: body.contentHash,
         sanitizedPayload: body.sanitizedPayload,
       });
-      sendJson(res, 200, result);
+      if (result.kind === 'payment_required') {
+        sendAgent402(res, result);
+        return;
+      }
+      if (result.kind === 'processing') {
+        // 异步改写进行中：HTTP 202 + PROCESSING，不等待 AI；调用方约 20 秒后
+        // 用同一 Payment-Proof、同一 deviceId、同一 body 重试同一单。
+        sendJson(res, 202, {
+          code: 'PROCESSING',
+          message: 'AI 正在生成改写，请稍后重试',
+          orderNo: result.orderNo,
+          retryAfterSeconds: result.retryAfterSeconds,
+        });
+        return;
+      }
+      sendJson(res, 200, result.rewrite);
       return;
     }
 

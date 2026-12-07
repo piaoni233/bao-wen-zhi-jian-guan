@@ -24,6 +24,24 @@ const MIGRATIONS = [
       }
     },
   },
+  {
+    version: 3,
+    /** @param {import('node:sqlite').DatabaseSync} db */
+    apply(db) {
+      // 异步改写记录表（AI 改写异步化）：一单一条记录，order_no 主键关联 orders。
+      db.exec(`CREATE TABLE IF NOT EXISTS async_rewrites (
+        order_no TEXT PRIMARY KEY REFERENCES orders (order_no),
+        status TEXT NOT NULL CHECK (status IN ('processing', 'done', 'failed')),
+        result_json TEXT NULL,
+        error_code TEXT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`);
+      db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_async_rewrites_status ON async_rewrites (status)`,
+      );
+    },
+  },
 ];
 
 const SCHEMA_SQL = `
@@ -136,6 +154,73 @@ export function openDatabase(dataDir) {
     }
   }
   return db;
+}
+
+/**
+ * 查异步改写记录（无记录返回 undefined）。
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {string} orderNo
+ * @returns {Record<string, any>|undefined}
+ */
+export function getAsyncRewrite(db, orderNo) {
+  return db.prepare('SELECT * FROM async_rewrites WHERE order_no = ?').get(orderNo);
+}
+
+/**
+ * 异步改写 processing 行的过期阈值（D1 修复）。
+ * 后台 AI 超时 120 秒；processing 行超过 150 秒未更新，说明后台任务已死
+ * （服务重启/崩溃），下次重试可接管并重启后台任务，避免已付款订单永久卡死。
+ */
+export const ASYNC_REWRITE_STALE_MS = 150_000;
+
+/**
+ * 认领异步改写：无记录则新建 processing；failed / 结果损坏的 done 记录重置为
+ * processing；已是 processing 则不认领，返回 false。
+ * 调用方须先读记录分流；本函数用条件 upsert 兜底并发认领（同一时刻只一人成功）。
+ * D1：processing 行若已过期（updated_at 超过 ASYNC_REWRITE_STALE_MS 未更新），
+ * 视为后台任务已死，允许接管并重启。
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {string} orderNo
+ * @returns {boolean} 是否认领成功
+ */
+export function claimAsyncRewriteProcessing(db, orderNo) {
+  const now = Date.now();
+  const info = db
+    .prepare(
+      `INSERT INTO async_rewrites (order_no, status, result_json, error_code, created_at, updated_at)
+       VALUES (?, 'processing', NULL, NULL, ?, ?)
+       ON CONFLICT(order_no) DO UPDATE SET
+         status = 'processing', result_json = NULL, error_code = NULL,
+         updated_at = excluded.updated_at
+       WHERE async_rewrites.status <> 'processing'
+          OR (async_rewrites.status = 'processing' AND async_rewrites.updated_at < ?)`,
+    )
+    .run(orderNo, now, now, now - ASYNC_REWRITE_STALE_MS);
+  return info.changes === 1;
+}
+
+/**
+ * 异步改写成功落库。
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {string} orderNo
+ * @param {string} resultJson handleRewrite 返回值（含 orderNo）的 JSON
+ */
+export function markAsyncRewriteDone(db, orderNo, resultJson) {
+  db.prepare(
+    `UPDATE async_rewrites SET status = 'done', result_json = ?, error_code = NULL, updated_at = ? WHERE order_no = ?`,
+  ).run(resultJson, Date.now(), orderNo);
+}
+
+/**
+ * 异步改写失败落库（下次重试可重新认领并重启后台任务）。
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {string} orderNo
+ * @param {string} errorCode HttpError.code 或其它错误标识
+ */
+export function markAsyncRewriteFailed(db, orderNo, errorCode) {
+  db.prepare(
+    `UPDATE async_rewrites SET status = 'failed', result_json = NULL, error_code = ?, updated_at = ? WHERE order_no = ?`,
+  ).run(errorCode, Date.now(), orderNo);
 }
 
 /**

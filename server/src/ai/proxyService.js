@@ -17,7 +17,7 @@ import { parseRewriteJsonResponse } from '../../../src/ai/client.js';
 import { verifyRewriteOutput } from '../../../src/ai/verifier.js';
 
 /** 后端调用中继单次超时：85 秒（留 10 秒余量给前端 95 秒超时，见 04 §3.5）。 */
-export const PROXY_TIMEOUT_MS = 85_000;
+export const PROXY_TIMEOUT_MS = 25_000;
 
 /** 核验或解析失败时追加的纠错提示词（自动重试 1 次）。 */
 export const RETRY_CORRECTION_MESSAGE =

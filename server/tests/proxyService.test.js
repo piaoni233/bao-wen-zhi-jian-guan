@@ -134,7 +134,7 @@ describe('proxyService', () => {
     const reqBody = JSON.parse(calls[0].init.body);
     assert.equal(reqBody.model, 'deepseek-test');
     assert.equal(reqBody.temperature, 0.7);
-    assert.equal(reqBody.max_tokens, 2500);
+    assert.equal(reqBody.max_tokens, 8000);
     assert.equal(reqBody.messages.length, 2);
 
     const ledger = getDailyTokenUsage(db, today);

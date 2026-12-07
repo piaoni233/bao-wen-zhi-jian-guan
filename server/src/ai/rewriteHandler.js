@@ -29,6 +29,38 @@ import {
 const VALID_PLATFORMS = new Set(['zhihu', 'xhs']);
 
 /**
+ * 校验改写入参（platform / contentHash / sanitizedPayload）。
+ * 供 handleRewrite 与 Agent 协议（agentRewrite.js）共用：Agent 首调必须用同一
+ * 校验 gate 建单，否则用户付完款、重试时才报 400。
+ * @param {{ platform: unknown, contentHash: unknown, sanitizedPayload: unknown }} input
+ * @returns {{ platform: 'zhihu'|'xhs', contentHash: string, sanitizedPayload: Record<string, any> }}
+ * @throws {HttpError}
+ */
+export function validateRewriteInput(input) {
+  const { platform, contentHash, sanitizedPayload } = input;
+  if (typeof platform !== 'string' || !VALID_PLATFORMS.has(platform)) {
+    throw new HttpError(400, 'INVALID_PLATFORM', '平台参数无效，仅支持 zhihu 或 xhs', false);
+  }
+  if (typeof contentHash !== 'string' || !contentHash.trim()) {
+    throw new HttpError(400, 'MISSING_HASH', '缺少当前篇标识，请重新生成报告后重试。', false);
+  }
+  if (!isPlainObject(sanitizedPayload)) {
+    throw new HttpError(400, 'INVALID_PAYLOAD', '改写载荷格式无效', false);
+  }
+  if (
+    sanitizedPayload.maskedOriginalText !== undefined &&
+    typeof sanitizedPayload.maskedOriginalText !== 'string'
+  ) {
+    throw new HttpError(400, 'INVALID_PAYLOAD', '改写载荷 maskedOriginalText 必须为字符串', false);
+  }
+  return {
+    platform: /** @type {'zhihu'|'xhs'} */ (platform),
+    contentHash: contentHash.trim(),
+    sanitizedPayload,
+  };
+}
+
+/**
  * 判断是否为普通对象（排除 null、数组及非对象值）。
  * @param {unknown} value
  * @returns {value is Record<string, any>}
@@ -64,30 +96,14 @@ function isPlainObject(value) {
  * @throws {HttpError}
  */
 export async function handleRewrite(db, input, options = {}) {
-  const { deviceId, platform, contentHash, sanitizedPayload } = input;
-
+  const { deviceId } = input;
   if (typeof deviceId !== 'string' || !deviceId.trim()) {
     throw new HttpError(400, 'INVALID_DEVICE', '设备标识无效', false);
   }
-  if (typeof platform !== 'string' || !VALID_PLATFORMS.has(platform)) {
-    throw new HttpError(400, 'INVALID_PLATFORM', '平台参数无效，仅支持 zhihu 或 xhs', false);
-  }
-  if (typeof contentHash !== 'string' || !contentHash.trim()) {
-    throw new HttpError(400, 'MISSING_HASH', '缺少当前篇标识，请重新生成报告后重试。', false);
-  }
-  if (!isPlainObject(sanitizedPayload)) {
-    throw new HttpError(400, 'INVALID_PAYLOAD', '改写载荷格式无效', false);
-  }
-  if (
-    sanitizedPayload.maskedOriginalText !== undefined &&
-    typeof sanitizedPayload.maskedOriginalText !== 'string'
-  ) {
-    throw new HttpError(400, 'INVALID_PAYLOAD', '改写载荷 maskedOriginalText 必须为字符串', false);
-  }
+  const { platform: typedPlatform, contentHash: cleanHash, sanitizedPayload } =
+    validateRewriteInput(input);
 
   const cleanDeviceId = deviceId.trim();
-  const cleanHash = contentHash.trim();
-  const typedPlatform = /** @type {'zhihu'|'xhs'} */ (platform);
 
   // 单设备改写并发锁：防止连点并发重复扣费
   /** @type {() => void} */

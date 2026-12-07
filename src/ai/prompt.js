@@ -182,7 +182,7 @@ export function unwrapDraftTag(text) {
 /** 改写模型配置（详细设计 05 §3.4）：创造性 0.7，输入截断 ≤4500 字。 */
 export const REWRITE_MODEL_CONFIG = Object.freeze({
   temperature: 0.7,
-  maxTokens: 2500,
+  maxTokens: 8000,
   maxInputChars: 4500,
 });
 
@@ -398,7 +398,7 @@ export const AI_REWRITE_SYSTEM_PROMPT = `你是一位熟悉知乎内容生态的
 5. 保留 [已脱敏] 标记，禁止虚构隐私内容（不得编造手机号、邮箱、微信号等）。
 6. 只输出严格 JSON，不要附加任何解释文本：
 {
-  "fullRewrite": "改写全文（200–3000 字，可直接发布；结构为新版开头 + 分段正文 + 结尾）",
+  "fullRewrite": "改写全文（字数按本次任务消息中的要求，可直接发布；结构为新版开头 + 分段正文 + 结尾）",
   "titleMatrix": ["备选标题1", "备选标题2", "备选标题3"],
   "coverPrompts": ["首图提示词1（画面描述 + 文字排版）", "首图提示词2"],
   "changeNotes": ["改了哪几处（≤5 条，每条 ≤40 字）"]
@@ -413,7 +413,7 @@ export const AI_REWRITE_SYSTEM_PROMPT_XHS = `你是一位熟悉小红书内容�
 5. 保留 [已脱敏] 标记，禁止虚构隐私内容（不得编造手机号、邮箱、微信号等）。
 6. 只输出严格 JSON，不要附加任何解释文本：
 {
-  "fullRewrite": "改写全文（200–3000 字，可直接发布；结构为标题 + 开头钩子 + 分段正文 + 结尾互动引导）",
+  "fullRewrite": "改写全文（字数按本次任务消息中的要求，可直接发布；结构为标题 + 开头钩子 + 分段正文 + 结尾互动引导）",
   "titleMatrix": ["备选标题1", "备选标题2", "备选标题3"],
   "coverPrompts": ["封面提示词1（画面描述 + 文字排版）", "封面提示词2"],
   "changeNotes": ["改了哪几处（≤5 条，每条 ≤40 字）"]
@@ -585,6 +585,18 @@ export function buildRewriteMessages(platform, payload) {
   const originalNote = hasOriginalText
     ? '（JSON 中的 maskedOriginalText 即脱敏后的原文全文，改写以它为准，请保留其中的 [已脱敏] 标记）'
     : '';
+  // 长度目标：与核验器（verifier.js 0.6–2.0 倍 + 200–3000 字）一致的实际窗口。
+  // 若只写“200–3000 字”，模型不知道核验暗中卡 2 倍，短原文必失败。
+  let lengthItem = '';
+  if (hasOriginalText) {
+    const origLen = [...unwrapDraftTag(payload.maskedOriginalText)].length;
+    const lo = Math.max(200, Math.ceil(origLen * 0.6));
+    const hi = Math.min(3000, Math.floor(origLen * 2.0));
+    // 原文 <100 字时 lo > hi：核验的 200 字下限与 2 倍上限无解，短原文必不过核验
+    //（需另行放宽核验器，此处只给模型最紧的上限）。
+    lengthItem =
+      lo <= hi ? `④ fullRewrite 字数控制在 ${lo}–${hi} 字` : `④ fullRewrite 字数控制在 ${hi} 字以内`;
+  }
   return [
     {
       role: 'system',
@@ -592,7 +604,7 @@ export function buildRewriteMessages(platform, payload) {
     },
     {
       role: 'user',
-      content: `以下是本次${platform === 'xhs' ? '小红书笔记' : '知乎回答'}改写的确定性诊断摘要${originalNote}（请勿重算或编造数字）：\n${JSON.stringify(payload, null, 2)}\n\n输出前自查：① 全文每个数字（含标题里的数字）都必须能在上方 JSON 中找到，找不到就删掉；② ${platform === 'xhs' ? '全文不得出现「回答」「赞同」两个词，包括改动说明里也不要复述它们' : '全文不得出现「笔记」「封面」「点赞」三个词，包括改动说明里也不要复述它们'}；③ 只输出 JSON，不要附加解释。`,
+      content: `以下是本次${platform === 'xhs' ? '小红书笔记' : '知乎回答'}改写的确定性诊断摘要${originalNote}（请勿重算或编造数字）：\n${JSON.stringify(payload, null, 2)}\n\n输出前自查：① 全文每个数字（含标题里的数字）都必须能在上方 JSON 中找到，找不到就删掉；② ${platform === 'xhs' ? '全文不得出现「回答」「赞同」两个词，包括改动说明里也不要复述它们' : '全文不得出现「笔记」「封面」「点赞」三个词，包括改动说明里也不要复述它们'}；③ 只输出 JSON，不要附加解释。${lengthItem ? `；${lengthItem}` : ''}`,
     },
   ];
 }
